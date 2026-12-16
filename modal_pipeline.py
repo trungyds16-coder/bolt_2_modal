@@ -65,14 +65,6 @@ openfold3_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("rclone", "curl", "git", "wget", "kalign", "build-essential")
     .pip_install("openfold3[cuequivariance]>=0.4.0,<0.5.0")
-    .run_commands(
-        "python -c 'import pathlib, re, openfold3; "
-        "p = next(pathlib.Path(openfold3.__file__).parent.rglob(\"model_config.py\")); "
-        "t = p.read_text(); "
-        "t = re.sub(r\"(use_deepspeed_evo_attention.{0,3}:\\s*)True\", r\"\\g<1>False\", t); "
-        "t = re.sub(r\"(use_cueq_triangle_kernels.{0,3}:\\s*)False\", r\"\\g<1>True\", t); "
-        "p.write_text(t); print(\"Patched\", p)'"
-    )
 )
 
 
@@ -1016,10 +1008,21 @@ def run_openfold3_one(
         raise RuntimeError("OpenFold3 weights missing in /vol/weights/openfold3. Run stage=prep_cpu first.")
     _link_home_openfold3(cache_dir)
 
-    out_dir = Path(f"/tmp/openfold3/{complex_id}")
-    shutil.rmtree(out_dir, ignore_errors=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # Switch default eval kernel from DeepSpeed to cuEquivariance (no DeepSpeed build in image)
+    try:
+        import openfold3 as _of3
 
+        for _mc in Path(_of3.__file__).parent.rglob("model_config.py"):
+            _txt = _mc.read_text(encoding="utf-8")
+            _patched = re.sub(r"(use_deepspeed_evo_attention.{0,3}:\s*)True", r"\g<1>False", _txt)
+            _patched = re.sub(r"(use_cueq_triangle_kernels.{0,3}:\s*)False", r"\g<1>True", _patched)
+            if _patched != _txt:
+                _mc.write_text(_patched, encoding="utf-8")
+    except Exception as _patch_exc:
+        print(f"[WARN OpenFold3] model_config patch skipped: {_patch_exc}", flush=True)
+
+    msa_stage_dir = Path(f"/tmp/openfold3_msas/{complex_id}")
+    shutil.rmtree(msa_stage_dir, ignore_errors=True)
     main_msas: dict[str, list[str]] = {}
     if msa_mode == "cpu_cached":
         for cid, col in (("A", "antigen_seq"), ("H", "heavy_seq"), ("L", "light_seq")):
@@ -1029,13 +1032,17 @@ def run_openfold3_one(
             src_a3m = Path(f"{VOL_PATH}/msa/chains/{seq_hash(seq)}.a3m")
             if not src_a3m.exists():
                 raise RuntimeError(f"Cached OpenFold3 MSA missing: {src_a3m}. Run stage=prep_cpu first.")
-            chain_msa_dir = out_dir / "msas" / cid
+            chain_msa_dir = msa_stage_dir / cid
             chain_msa_dir.mkdir(parents=True, exist_ok=True)
             dst_a3m = chain_msa_dir / "colabfold_main.a3m"
             os.symlink(src_a3m, dst_a3m)
             main_msas[cid] = [str(dst_a3m)]
 
     query_json = build_openfold3_json(row, main_msas=main_msas if msa_mode == "cpu_cached" else None)
+
+    out_dir = Path(f"/tmp/openfold3/{complex_id}")
+    shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     qfile = out_dir / f"{complex_id}.json"
     qfile.write_text(query_json, encoding="utf-8")
 
@@ -1059,8 +1066,9 @@ def run_openfold3_one(
     try:
         res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1100)
         if res.returncode != 0:
-            tail = (res.stderr or res.stdout or "").strip()[-1500:]
-            raise RuntimeError(f"run_openfold exit {res.returncode}: {tail}")
+            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-1500:]
+            print(f"[FAIL OpenFold3] {complex_id} (exit {res.returncode}):\n{tail}", flush=True)
+            raise RuntimeError(f"run_openfold exit {res.returncode}: {tail[-400:]}")
         valid = sync_to_remote(str(out_dir), f"openfold3/{complex_id}", model_name="openfold3")
         upload_done_flag(
             f"openfold3/{complex_id}",
@@ -1075,10 +1083,11 @@ def run_openfold3_one(
         )
         return {"id": complex_id, "status": "completed", "files": len(valid)}
     except Exception as exc:
-        print(f"[FAIL OpenFold3] {complex_id}: {exc}")
-        return {"id": complex_id, "status": "failed", "error": str(exc)[:400]}
+        print(f"[FAIL OpenFold3] {complex_id}: {exc}", flush=True)
+        return {"id": complex_id, "status": "failed", "error": str(exc)[-400:]}
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
+        shutil.rmtree(msa_stage_dir, ignore_errors=True)
 
 
 def load_rows_from_csv_spec(csv_path: str) -> list[dict]:
