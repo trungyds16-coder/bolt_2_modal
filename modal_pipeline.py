@@ -63,7 +63,7 @@ base_cpu_image = (
 # (openfold3 >= 0.5.0 switches default weights to OpenBind-0 with cutoff 2025-06-30).
 openfold3_image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("rclone", "curl", "git", "wget", "kalign", "build-essential")
+    .apt_install("rclone", "curl", "git", "wget", "kalign", "build-essential", "libxrender1", "libxext6", "libsm6")
     .pip_install("openfold3[cuequivariance]>=0.4.0,<0.5.0")
 )
 
