@@ -1,11 +1,13 @@
 """
-Lightning AI Studio ($25 M1 + $15 M2 @ $2.71/hr) Chai-1 Companion Runner (v2.4).
+Lightning AI Studio ($25 M1 + $15 M2 @ $2.71/hr) Chai-1 Companion Runner (v2.5).
 
-Strict CPU-Prep vs Pure-GPU Separation:
+Strict CPU-Prep vs Pure-GPU Separation with Unified `msa_cache/chains/{sha}.a3m` SSoT:
   1. `--mode prep_cpu` (Run on FREE/cheap CPU Studio, $0 GPU):
        - Downloads & verifies Chai-1 weights (`models_v2/*.pt`, `conformers_v1.apkl`, ESM2)
          into `CHAI_DOWNLOADS_DIR` (`--weights_dir/chai1`)
-       - Pulls ALL pre-computed `.aligned.pqt` MSAs from Drive (`msa_cache/chai1/`) into `--msa_cache_dir/chai1`
+       - Pulls unified canonical `msa_cache/chains/*.a3m` from Drive -> `--msa_cache_dir/chains`
+       - Converts each needed chain `.a3m` locally on CPU into `--msa_cache_dir/chai1/*.aligned.pqt`
+         with `.done_{h}` checkpoint markers (never uploads duplicate `.aligned.pqt` to Drive!)
        - Prints `READY_FOR_GPU` verification summary
   2. `--mode fold` (Run on GPU Studio @ $2.71/hr — Pure GPU Only!):
        - Fail-fast CUDA check + strict `verify_local_ready()` BEFORE folding any complex
@@ -259,6 +261,26 @@ def verify_local_ready(
                     f"Cached Chai-1 .aligned.pqt MSAs missing in {chai_msa}. "
                     "Run `--mode prep_cpu` on CPU Studio first!"
                 )
+            chains_dir = msa_root / "chains"
+            if chains_dir.exists():
+                missing_done = []
+                seen_h = set()
+                for r in rows:
+                    for col in ("antigen_seq", "heavy_seq", "light_seq"):
+                        s = (r.get(col) or "").strip()
+                        if not s:
+                            continue
+                        h = seq_hash(s)
+                        if h in seen_h:
+                            continue
+                        seen_h.add(h)
+                        if not (chai_msa / f".done_{h}").exists():
+                            missing_done.append(h)
+                if missing_done:
+                    raise RuntimeError(
+                        f"Missing {len(missing_done)} local Chai-1 .done_<hash> checkpoints "
+                        f"(first 5: {missing_done[:5]}). Run `--mode prep_cpu` on CPU Studio first!"
+                    )
             n_pqt = len(pqts)
         return {"weights_ok": True, "models_v2_pts": len(pts), "n_pqt_files": n_pqt}
 
@@ -307,13 +329,78 @@ else:
 print("Chai-1 weights verified.")
 """
         subprocess.run(["python", "-c", py_cmd], env=env, check=True)
-        local_msa = msa_root / "chai1"
-        local_msa.mkdir(parents=True, exist_ok=True)
-        print(f"[Lightning CPU Prep] Pulling {remote_root}/msa_cache/chai1 -> {local_msa}...")
+        chains_dir = msa_root / "chains"
+        chai_msa = msa_root / "chai1"
+        chains_dir.mkdir(parents=True, exist_ok=True)
+        chai_msa.mkdir(parents=True, exist_ok=True)
+        print(f"[Lightning CPU Prep] Pulling unified {remote_root}/msa_cache/chains -> {chains_dir}...")
         subprocess.run(
-            ["rclone", "copy", f"{remote_root}/msa_cache/chai1", str(local_msa), "--config", conf_path, "--ignore-existing"],
+            ["rclone", "copy", f"{remote_root}/msa_cache/chains", str(chains_dir), "--config", conf_path, "--ignore-existing"],
             check=True,
         )
+
+        unique_hashes = []
+        seen_h = set()
+        for r in rows:
+            for col in ("antigen_seq", "heavy_seq", "light_seq"):
+                s = (r.get(col) or "").strip()
+                if s:
+                    h = seq_hash(s)
+                    if h not in seen_h:
+                        seen_h.add(h)
+                        unique_hashes.append(h)
+
+        converted = 0
+        skipped = 0
+        for h in unique_hashes:
+            marker = chai_msa / f".done_{h}"
+            if marker.exists():
+                skipped += 1
+                continue
+            src_a3m = chains_dir / f"{h}.a3m"
+            if not src_a3m.exists() or src_a3m.stat().st_size <= 10:
+                raise RuntimeError(
+                    f"Missing unified chain A3M {src_a3m}. Run Modal `stage=msa_cpu` first!"
+                )
+            tmp_in = Path(f"/tmp/lt_chai_a3m_{h}")
+            tmp_out = Path(f"/tmp/lt_chai_pqt_{h}")
+            shutil.rmtree(tmp_in, ignore_errors=True)
+            shutil.rmtree(tmp_out, ignore_errors=True)
+            tmp_in.mkdir(parents=True, exist_ok=True)
+            tmp_out.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(src_a3m, tmp_in / "uniref90_hits.a3m")
+                res_pqt = subprocess.run(
+                    ["chai-lab", "a3m-to-pqt", str(tmp_in), "--output-directory", str(tmp_out)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                if res_pqt.returncode != 0:
+                    res_pqt = subprocess.run(
+                        ["chai-lab", "a3m-to-pqt", str(tmp_in)],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                pqt_hits = list(tmp_out.glob("*.aligned.pqt")) + list(tmp_in.glob("*.aligned.pqt"))
+                if not pqt_hits:
+                    raise RuntimeError(
+                        f"chai-lab a3m-to-pqt produced no .aligned.pqt for {h}: "
+                        f"exit={res_pqt.returncode} stderr={res_pqt.stderr.strip()[-300:]}"
+                    )
+                for pqt in pqt_hits:
+                    shutil.copy2(pqt, chai_msa / pqt.name)
+                marker.write_text("ok", encoding="utf-8")
+                converted += 1
+            finally:
+                shutil.rmtree(tmp_in, ignore_errors=True)
+                shutil.rmtree(tmp_out, ignore_errors=True)
+        print(f"[Lightning CPU Prep] Chai-1 local .aligned.pqt ready: converted={converted}, skipped={skipped}")
     else:
         import importlib.metadata as ilm
 

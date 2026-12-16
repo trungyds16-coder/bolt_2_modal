@@ -1,21 +1,27 @@
 """
-Ab-Ag 4-Model Strict 1-Platform-1-Model Consensus Pipeline (v2.4 — Zero-Wait GPU Gates)
+Ab-Ag 4-Model Strict 1-Platform-1-Model Consensus Pipeline (v2.5 — Unified Single-MSA SSoT)
 
-Compute Allocation (1 Platform = 1 Model):
+Compute Allocation (1 Platform = 1 Model) with ONE Shared MSA Cache (`msa_cache/chains/{sha}.a3m`):
   1. NVIDIA BioNeMo NIM (1,000 free credits, GitHub Actions CPU):
-       - 100% Boltz-2 (`scripts/run_boltz2_nim_csv.py`)
+       - 100% Boltz-2 (`scripts/run_boltz2_nim_csv.py`): reads unified `msa_cache/chains/{sha}.a3m`
+         (capped <= 500 seqs for NIM) first; any missing chain fetched via NIM is exported back to
+         `msa_cache/chains/{sha}.a3m`.
   2. Modal (GitHub Actions, $30/mo x 2):
-       - `prep_cpu` ($0 GPU): Downloads OpenFold3 (<0.5.0) weights, pre-computes deduplicated
-         chain MSAs once on CPU, converts to OpenFold3 `.a3m`, Chai-1 `.aligned.pqt`, and
-         ColabFold multimer `.a3m`, and syncs ALL caches to Drive `msa_cache/`.
+       - `prep_cpu` ($0 GPU): Downloads OpenFold3 (<0.5.0) weights, imports existing Drive
+         `msa_cache/chains/*.a3m` + legacy NVIDIA NIM `_msa_cache/msa_*.json` (Part A/B/C), fetches
+         only missing chains once on CPU, and checkpoints every 10 chains to `/vol/msa/chains/` and
+         Drive `msa_cache/chains/`.
        - `openfold3` (A100-80GB): Pure GPU only! Pre-flight CPU check verifies 100% of
-         weights + MSAs exist on Volume BEFORE spawning any A100-80GB container.
+         weights + MSAs exist (auto-syncing from Drive `msa_cache/chains/` if needed) BEFORE
+         spawning any A100-80GB container.
   3. Lightning AI Studio ($25 M1 + $15 M2 @ $2.71/hr):
        - 100% Chai-1 (`scripts/lightning_gpu_companion.py`): `--mode prep_cpu` on CPU Studio
-         ($0 GPU) -> `--mode fold` on GPU Studio (pure GPU, zero downloads/MSA waits).
+         ($0 GPU) pulls unified `msa_cache/chains/` and converts `.aligned.pqt` locally with `.done_{h}`
+         checkpoints -> `--mode fold` on GPU Studio (pure GPU, zero downloads/MSA waits).
   4. Google Colab Pro (200 CU/mo + free CPU):
-       - 100% AF2-Multimer v3 (`scripts/colab_a100_companion.py`): `--mode prep_cpu` (free CPU)
-         -> `--mode fold --strict_cached_msa --num_relax 1` on A100 -> `--mode audit` & `--mode analyze`.
+       - 100% AF2-Multimer v3 (`scripts/colab_a100_companion.py`): `--mode prep_cpu` verifies
+         unified `msa_cache/chains/` (zero Drive multimer duplication) -> `--mode fold --strict_cached_msa`
+         assembles multimer `.a3m` in `/tmp` on the fly on A100 -> `--mode audit` & `--mode analyze`.
 """
 
 from __future__ import annotations
@@ -59,13 +65,6 @@ openfold3_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("rclone", "curl", "git", "wget", "kalign", "build-essential")
     .pip_install("openfold3[cuequivariance]>=0.4.0,<0.5.0")
-)
-
-# Used ONLY on CPU (`build_chai1_pqt_cpu`) to pre-generate Chai-1 .aligned.pqt for Lightning AI
-chai1_image = (
-    modal.Image.debian_slim(python_version="3.11")
-    .apt_install("rclone", "git", "kalign", "libxrender1", "libxext6")
-    .pip_install("chai_lab>=0.6.0,<1.0.0", "pyarrow")
 )
 
 
@@ -303,6 +302,47 @@ def a3m_to_boltz_csv(a3m_text: str, query_seq: str, max_rows: int = 4096) -> str
         if len(out_lines) - 1 >= max_rows:
             break
     return "\n".join(out_lines) + "\n"
+
+
+def nim_msa_json_to_a3m(msa_dict: dict, query_seq: str) -> str:
+    """Converts NVIDIA MSA-Search NIM cached JSON (`Uniref30_2302` / `colabfold_envdb_202108`) into canonical `.a3m`."""
+    q_clean = query_seq.strip()
+    if not q_clean:
+        raise ValueError("query_seq must be non-empty")
+
+    alignments = msa_dict.get("alignments") if isinstance(msa_dict.get("alignments"), dict) else msa_dict
+    if not isinstance(alignments, dict) or not alignments:
+        raise ValueError("Invalid NIM MSA JSON: missing alignments mapping")
+
+    db_keys = list(alignments.keys())
+    if len(db_keys) > 1:
+        db_keys = [k for k in db_keys if k.lower() != "colabfold"]
+    db_keys.sort(key=lambda k: (0 if "uniref" in k.lower() else 1, k.lower()))
+
+    merged: list[tuple[str, str]] = [("101", q_clean)]
+    seen = {q_clean}
+    for db_name in db_keys:
+        fmt_map = alignments.get(db_name)
+        if not isinstance(fmt_map, dict):
+            continue
+        rec = None
+        for fk, rv in fmt_map.items():
+            if fk.lower() == "a3m":
+                rec = rv
+                break
+        if rec is None:
+            continue
+        a3m_raw = rec.get("alignment", "") if isinstance(rec, dict) else (rec if isinstance(rec, str) else "")
+        if not a3m_raw:
+            continue
+        for hdr, hseq in parse_a3m_records(a3m_raw):
+            aligned_cols = re.sub(r"[a-z]", "", hseq)
+            if len(aligned_cols) != len(q_clean) or hseq in seen:
+                continue
+            seen.add(hseq)
+            merged.append((hdr, hseq))
+
+    return "\n".join(f">{h}\n{s}" for h, s in merged) + "\n"
 
 
 def assemble_colabfold_multimer_a3m(chain_seqs: list[str], chain_a3ms: list[str]) -> str:
@@ -673,18 +713,24 @@ def _fetch_single_msa_from_colabfold(seq: str, max_retries: int = 5) -> str:
     timeout=3600,
     max_containers=1,
 )
-def fetch_and_prep_msa_cpu(rows: list[dict], sync_colab_to_drive: bool = True):
+def fetch_and_prep_msa_cpu(
+    rows: list[dict],
+    sync_to_drive: bool = True,
+    legacy_nim_dir: str = "02_predictions_v54_nim",
+    legacy_root_folder_id: str = "1_IaH_lIJRPF2tfBz_8Z6fmfQKJRJD7Hb",
+    max_consecutive_errors: int = 5,
+):
     """
-    Pre-computes deduplicated per-chain MSAs once on cheap CPU ($0 GPU):
-      - /vol/msa/chains/{h}.a3m            (OpenFold3 on Modal)
-      - /vol/msa/colabfold/{cid}/{cid}.a3m (Colab Pro AF2-Multimer v3)
-    Syncs both folders to Drive `msa_cache/` when `sync_colab_to_drive=True`.
+    Unified Single-MSA SSoT (`msa_cache/chains/{sha}.a3m`) shared across ALL 4 models:
+      1. Pulls existing `msa_cache/chains/*.a3m` from Drive into `/vol/msa/chains/`
+      2. Auto-imports & converts legacy NVIDIA NIM `_msa_cache/*.json` (Part A/B/C) +
+         `msa_cache/nim/*.json` so previously fetched chains are NEVER re-queried
+      3. Queries `api.colabfold.com` ONLY for genuinely missing chains, committing Volume and
+         syncing `--ignore-existing` to Drive every 10 newly fetched chains.
     """
     vol.reload()
     chains_dir = Path(f"{VOL_PATH}/msa/chains")
-    colab_dir = Path(f"{VOL_PATH}/msa/colabfold")
-    for d in (chains_dir, colab_dir):
-        d.mkdir(parents=True, exist_ok=True)
+    chains_dir.mkdir(parents=True, exist_ok=True)
 
     unique_seqs: dict[str, str] = {}
     for r in rows:
@@ -693,163 +739,152 @@ def fetch_and_prep_msa_cpu(rows: list[dict], sync_colab_to_drive: bool = True):
             if s:
                 unique_seqs[seq_hash(s)] = s
 
-    fetched = 0
-    cached = 0
-    failed: list[dict] = []
-    for idx, (h, seq) in enumerate(unique_seqs.items(), start=1):
-        a3m_path = chains_dir / f"{h}.a3m"
-        if a3m_path.exists() and a3m_path.stat().st_size > 10:
-            cached += 1
-        else:
-            try:
-                a3m_text = _fetch_single_msa_from_colabfold(seq)
-                a3m_path.write_text(a3m_text, encoding="utf-8")
-                fetched += 1
-                time.sleep(2.0)  # Polite rate pacing for api.colabfold.com
-            except Exception as exc:
-                failed.append({"hash": h, "error": str(exc)[:300]})
-                continue
-        if fetched > 0 and idx % 10 == 0:
-            vol.commit()
-
-    cf_ready = 0
-    for r in rows:
-        cid = r["complex_id"].strip()
-        cseqs = [r["antigen_seq"].strip(), r["heavy_seq"].strip()]
-        light = (r.get("light_seq") or "").strip()
-        if light:
-            cseqs.append(light)
-        a3m_paths = [chains_dir / f"{seq_hash(s)}.a3m" for s in cseqs]
-        if not all(p.exists() for p in a3m_paths):
-            continue
-        out_cdir = colab_dir / cid
-        out_cdir.mkdir(parents=True, exist_ok=True)
-        out_a3m = out_cdir / f"{cid}.a3m"
-        if not out_a3m.exists():
-            chain_texts = [p.read_text(encoding="utf-8") for p in a3m_paths]
-            out_a3m.write_text(assemble_colabfold_multimer_a3m(cseqs, chain_texts), encoding="utf-8")
-        cf_ready += 1
-
-    vol.commit()
-
-    drive_synced = False
-    if sync_colab_to_drive and unique_seqs:
+    # Checkpoint Pull #1: Pull existing canonical chains/*.a3m from Drive
+    if sync_to_drive and unique_seqs:
         conf_path = None
         try:
             conf_path, remote_root = _write_rclone_conf()
-            for src_dir, rel_dst in (
-                (colab_dir, "msa_cache/colabfold"),
-                (chains_dir, "msa_cache/chains"),
-            ):
-                res = subprocess.run(
-                    ["rclone", "copy", str(src_dir), f"{remote_root}/{rel_dst}", "--config", conf_path],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-                if res.returncode != 0:
-                    raise RuntimeError(f"rclone {rel_dst} sync failed: {res.stderr.strip()[:300]}")
-            drive_synced = True
-        finally:
-            _cleanup_rclone_conf(conf_path)
-
-    if failed:
-        raise RuntimeError(f"MSA CPU prep had {len(failed)} failures: {failed[:3]}")
-
-    return {
-        "unique_chains": len(unique_seqs),
-        "fetched": fetched,
-        "cached": cached,
-        "colabfold_multimer_a3m": cf_ready,
-        "drive_synced": drive_synced,
-        "hashes": list(unique_seqs.keys()),
-    }
-
-
-@app.function(
-    image=chai1_image,
-    volumes={VOL_PATH: vol},
-    secrets=[rclone_secret],
-    timeout=3600,
-    max_containers=1,
-)
-def build_chai1_pqt_cpu(seq_hashes: list[str], sync_to_drive: bool = True):
-    """Converts cached per-chain .a3m files into Chai-1 <hash>.aligned.pqt on CPU and syncs to Drive for Lightning AI."""
-    vol.reload()
-    chains_dir = Path(f"{VOL_PATH}/msa/chains")
-    chai_msa_dir = Path(f"{VOL_PATH}/msa/chai1")
-    chai_msa_dir.mkdir(parents=True, exist_ok=True)
-
-    converted = 0
-    skipped = 0
-    for h in seq_hashes:
-        marker = chai_msa_dir / f".done_{h}"
-        if marker.exists():
-            skipped += 1
-            continue
-        src_a3m = chains_dir / f"{h}.a3m"
-        if not src_a3m.exists():
-            raise RuntimeError(f"Missing chain A3M {src_a3m} for Chai-1 conversion")
-        tmp_in = Path(f"/tmp/chai_a3m_{h}")
-        tmp_out = Path(f"/tmp/chai_pqt_{h}")
-        shutil.rmtree(tmp_in, ignore_errors=True)
-        shutil.rmtree(tmp_out, ignore_errors=True)
-        tmp_in.mkdir(parents=True, exist_ok=True)
-        tmp_out.mkdir(parents=True, exist_ok=True)
-        try:
-            # Standard database filename recognized by chai-lab a3m-to-pqt
-            shutil.copy2(src_a3m, tmp_in / "uniref90_hits.a3m")
-            res_pqt = subprocess.run(
-                ["chai-lab", "a3m-to-pqt", str(tmp_in), "--output-directory", str(tmp_out)],
+            subprocess.run(
+                ["rclone", "copy", f"{remote_root}/msa_cache/chains", str(chains_dir), "--config", conf_path, "--ignore-existing"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 check=False,
             )
-            if res_pqt.returncode != 0:
-                res_pqt = subprocess.run(
-                    ["chai-lab", "a3m-to-pqt", str(tmp_in)],
+        finally:
+            _cleanup_rclone_conf(conf_path)
+
+    # Checkpoint Pull #2: Reuse existing NVIDIA NIM _msa_cache/*.json (Part A/B/C)
+    reused_from_nim = 0
+    missing_hashes = {
+        h for h in unique_seqs if not (chains_dir / f"{h}.a3m").exists() or (chains_dir / f"{h}.a3m").stat().st_size <= 10
+    }
+    if missing_hashes and sync_to_drive:
+        nim_import_dir = Path("/tmp/nim_msa_import")
+        shutil.rmtree(nim_import_dir, ignore_errors=True)
+        nim_import_dir.mkdir(parents=True, exist_ok=True)
+        conf_path = None
+        try:
+            conf_path, remote_root = _write_rclone_conf()
+            remote_name = remote_root.split(":", 1)[0]
+            pull_cmds = [
+                [
+                    "rclone",
+                    "copy",
+                    f"{remote_root}/msa_cache/nim",
+                    str(nim_import_dir),
+                    "--config",
+                    conf_path,
+                    "--include",
+                    "*.json",
+                ]
+            ]
+            if legacy_nim_dir:
+                leg_cmd = [
+                    "rclone",
+                    "copy",
+                    f"{remote_name}:{legacy_nim_dir.strip('/')}/_msa_cache",
+                    str(nim_import_dir),
+                    "--config",
+                    conf_path,
+                    "--include",
+                    "*.json",
+                ]
+                if legacy_root_folder_id:
+                    leg_cmd.extend(["--drive-root-folder-id", legacy_root_folder_id])
+                pull_cmds.append(leg_cmd)
+            for cmd in pull_cmds:
+                subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+
+            for jp in nim_import_dir.rglob("*.json"):
+                m = re.search(r"([0-9a-f]{16})\.json$", jp.name)
+                if not m:
+                    continue
+                h = m.group(1)
+                if h not in missing_hashes or (chains_dir / f"{h}.a3m").exists():
+                    continue
+                try:
+                    data = json.loads(jp.read_text(encoding="utf-8"))
+                    a3m_text = nim_msa_json_to_a3m(data, unique_seqs[h])
+                    (chains_dir / f"{h}.a3m").write_text(a3m_text, encoding="utf-8")
+                    reused_from_nim += 1
+                    missing_hashes.discard(h)
+                except Exception as exc:
+                    print(f"[WARN] Skipped NIM MSA {jp.name}: {exc}")
+
+            if reused_from_nim > 0:
+                vol.commit()
+                subprocess.run(
+                    ["rclone", "copy", str(chains_dir), f"{remote_root}/msa_cache/chains", "--config", conf_path, "--ignore-existing"],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     check=False,
                 )
-            pqt_hits = list(tmp_out.glob("*.aligned.pqt")) + list(tmp_in.glob("*.aligned.pqt"))
-            if not pqt_hits:
-                raise RuntimeError(
-                    f"chai-lab a3m-to-pqt produced no .aligned.pqt for {h}: "
-                    f"exit={res_pqt.returncode} stderr={res_pqt.stderr.strip()[-300:]}"
-                )
-            for pqt in pqt_hits:
-                shutil.copy2(pqt, chai_msa_dir / pqt.name)
-            marker.write_text("ok", encoding="utf-8")
-            converted += 1
         finally:
-            shutil.rmtree(tmp_in, ignore_errors=True)
-            shutil.rmtree(tmp_out, ignore_errors=True)
+            _cleanup_rclone_conf(conf_path)
+            shutil.rmtree(nim_import_dir, ignore_errors=True)
 
+    # Fetch ONLY genuinely missing chains from api.colabfold.com with incremental checkpoints
+    fetched = 0
+    cached = 0
+    consecutive_errors = 0
+    failed: list[dict] = []
+    for h, seq in unique_seqs.items():
+        a3m_path = chains_dir / f"{h}.a3m"
+        if a3m_path.exists() and a3m_path.stat().st_size > 10:
+            cached += 1
+            continue
+        try:
+            a3m_text = _fetch_single_msa_from_colabfold(seq)
+            a3m_path.write_text(a3m_text, encoding="utf-8")
+            fetched += 1
+            consecutive_errors = 0
+            time.sleep(2.0)  # Polite rate pacing for api.colabfold.com
+        except Exception as exc:
+            consecutive_errors += 1
+            failed.append({"hash": h, "error": str(exc)[:300]})
+            if consecutive_errors >= max_consecutive_errors:
+                print(f"[Circuit Breaker] Stopping MSA fetch after {consecutive_errors} consecutive errors.")
+                break
+            continue
+
+        if fetched % 10 == 0:
+            vol.commit()
+            if sync_to_drive:
+                conf_path = None
+                try:
+                    conf_path, remote_root = _write_rclone_conf()
+                    subprocess.run(
+                        [
+                            "rclone",
+                            "copy",
+                            str(chains_dir),
+                            f"{remote_root}/msa_cache/chains",
+                            "--config",
+                            conf_path,
+                            "--ignore-existing",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                finally:
+                    _cleanup_rclone_conf(conf_path)
+
+    # Final Checkpoint BEFORE raising on `failed` so zero fetched work is ever lost
     vol.commit()
-
     drive_synced = False
-    if sync_to_drive and any(chai_msa_dir.glob("*.aligned.pqt")):
+    if sync_to_drive and any(chains_dir.glob("*.a3m")):
         conf_path = None
         try:
             conf_path, remote_root = _write_rclone_conf()
             res = subprocess.run(
-                [
-                    "rclone",
-                    "copy",
-                    str(chai_msa_dir),
-                    f"{remote_root}/msa_cache/chai1",
-                    "--config",
-                    conf_path,
-                    "--exclude",
-                    ".done_*",
-                ],
+                ["rclone", "copy", str(chains_dir), f"{remote_root}/msa_cache/chains", "--config", conf_path, "--ignore-existing"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -857,26 +892,65 @@ def build_chai1_pqt_cpu(seq_hashes: list[str], sync_to_drive: bool = True):
                 check=False,
             )
             if res.returncode != 0:
-                raise RuntimeError(f"rclone msa_cache/chai1 sync failed: {res.stderr.strip()[:300]}")
+                raise RuntimeError(f"rclone msa_cache/chains sync failed: {res.stderr.strip()[:300]}")
             drive_synced = True
         finally:
             _cleanup_rclone_conf(conf_path)
 
-    return {"chai1_pqt_converted": converted, "skipped": skipped, "drive_synced": drive_synced}
+    if failed:
+        raise RuntimeError(
+            f"MSA CPU prep had {len(failed)} failures (checkpointed {cached + fetched} chains on Volume/Drive): {failed[:3]}"
+        )
+
+    return {
+        "unique_chains": len(unique_seqs),
+        "cached": cached,
+        "reused_from_nim": reused_from_nim,
+        "fetched": fetched,
+        "drive_synced": drive_synced,
+        "hashes": list(unique_seqs.keys()),
+    }
 
 
 @app.function(
     image=base_cpu_image,
     volumes={VOL_PATH: vol},
+    secrets=[rclone_secret],
     timeout=600,
     max_containers=1,
 )
 def verify_openfold3_ready_cpu(rows: list[dict]) -> dict:
-    """CPU Pre-Flight Gate ($0 GPU): ensures weights & 100% of MSAs are cached before A100-80GB turns on."""
+    """CPU Pre-Flight Gate ($0 GPU): auto-syncs Drive `msa_cache/chains/` if needed, then verifies weights & 100% MSAs."""
     vol.reload()
+    chains_dir = Path(f"{VOL_PATH}/msa/chains")
+    chains_dir.mkdir(parents=True, exist_ok=True)
+    missing_local = any(
+        not (chains_dir / f"{seq_hash((r.get(col) or '').strip())}.a3m").exists()
+        for r in rows
+        for col in ("antigen_seq", "heavy_seq", "light_seq")
+        if (r.get(col) or "").strip()
+    )
+    if missing_local:
+        conf_path = None
+        try:
+            conf_path, remote_root = _write_rclone_conf()
+            subprocess.run(
+                ["rclone", "copy", f"{remote_root}/msa_cache/chains", str(chains_dir), "--config", conf_path, "--ignore-existing"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            vol.commit()
+        except Exception as exc:
+            print(f"[WARN] Pre-flight Drive msa_cache/chains pull note: {exc}")
+        finally:
+            _cleanup_rclone_conf(conf_path)
+
     return check_openfold3_assets_on_disk(
         Path(f"{VOL_PATH}/weights/openfold3"),
-        Path(f"{VOL_PATH}/msa/chains"),
+        chains_dir,
         rows,
     )
 
@@ -996,9 +1070,8 @@ def main(
     print(f"Running stage={stage} on slice [{start_idx}:{start_idx + len(rows)}] / {len(all_rows)}")
 
     if stage in ("prep_cpu", "msa_cpu"):
-        msa_summary = fetch_and_prep_msa_cpu.remote(rows, sync_colab_to_drive=True)
-        chai_pqt = build_chai1_pqt_cpu.remote(msa_summary["hashes"], sync_to_drive=True)
-        print(json.dumps({"msa_cpu": msa_summary, "chai1_pqt": chai_pqt}, indent=2))
+        msa_summary = fetch_and_prep_msa_cpu.remote(rows, sync_to_drive=True)
+        print(json.dumps({"msa_cpu": msa_summary}, indent=2))
         return
 
     if stage == "openfold3":

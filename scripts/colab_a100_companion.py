@@ -1,12 +1,14 @@
 """
-Colab Pro Companion Hub (v2.4 — Zero-Wait A100 Gate + Free CPU Prep/Audit/Analyze).
+Colab Pro Companion Hub (v2.5 — Unified Single-MSA SSoT + Zero-Wait A100 Gate).
 
 Role in the 4-Platform 1-to-1 Compute Split:
   1. `--mode prep_cpu` (Free Colab CPU, 0 CU):
-       - Verifies 100% of pending complexes have pre-computed `.a3m` in Drive `msa_cache/colabfold/`
+       - Verifies 100% of pending complexes have pre-computed `.a3m` in Drive `msa_cache/chains/{sha}.a3m`
+         (or legacy `msa_cache/colabfold/` — zero Drive multimer duplication required!)
        - Optionally pre-downloads AF2-Multimer v3 params into Drive `weights/colabfold/` (`--download_weights`)
   2. `--mode fold` (Colab Pro A100, 200 CU/mo — Pure GPU Only):
        - Runs `--strict_cached_msa` pre-flight gate BEFORE folding (refuses to burn A100 waiting on MMseqs2)
+       - Assembles multimer `.a3m` on the fly in `/tmp` from unified `msa_cache/chains/{sha}.a3m`
        - Uses `--num-relax 1`, JAX unified memory flags, and cached params if present
        - Fail-fast checks BOTH `jax.default_backend() == "gpu"` AND `openmm` CUDA platform
   3. `--mode audit` (Free Colab CPU):
@@ -20,9 +22,11 @@ from __future__ import annotations
 import argparse
 import csv
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -89,6 +93,76 @@ def validate_struct_outputs(
     return valid
 
 
+def seq_hash(seq: str) -> str:
+    return hashlib.sha256(seq.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def parse_a3m_records(a3m_text: str) -> list[tuple[str, str]]:
+    records: list[tuple[str, str]] = []
+    header: str | None = None
+    buf: list[str] = []
+    for raw in a3m_text.splitlines():
+        line = raw.strip().replace("\x00", "")
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(">"):
+            if header is not None and buf:
+                records.append((header, "".join(buf)))
+            header = line[1:].strip()
+            buf = []
+        else:
+            buf.append(line)
+    if header is not None and buf:
+        records.append((header, "".join(buf)))
+    return records
+
+
+def assemble_colabfold_multimer_a3m(chain_seqs: list[str], chain_a3ms: list[str]) -> str:
+    """Assembles a ColabFold multimer `.a3m` on the fly from per-chain `.a3m` files in unified cache."""
+    if len(chain_seqs) != len(chain_a3ms) or not chain_seqs:
+        raise ValueError("chain_seqs and chain_a3ms must be non-empty and equal length")
+    lengths = [len(s.strip()) for s in chain_seqs]
+    header_line = f"#{','.join(str(x) for x in lengths)}\t{','.join('1' for _ in lengths)}"
+    tags = [str(101 + i) for i in range(len(chain_seqs))]
+    lines = [
+        header_line,
+        ">" + "\t".join(tags),
+        "".join(s.strip() for s in chain_seqs),
+    ]
+
+    for idx, (qseq, a3m_text) in enumerate(zip(chain_seqs, chain_a3ms)):
+        left_gaps = "-" * sum(lengths[:idx])
+        right_gaps = "-" * sum(lengths[idx + 1 :])
+        q_clean = qseq.strip()
+        lines.append(f">{tags[idx]}")
+        lines.append(f"{left_gaps}{q_clean}{right_gaps}")
+        seen = {q_clean}
+        for hdr, seq in parse_a3m_records(a3m_text):
+            seq_no_ins = re.sub(r"[a-z]", "", seq)
+            if seq == q_clean or seq_no_ins == q_clean or seq in seen:
+                continue
+            seen.add(seq)
+            lines.append(f">{hdr}")
+            lines.append(f"{left_gaps}{seq}{right_gaps}")
+    return "\n".join(lines) + "\n"
+
+
+def has_all_chain_msas(chains_dir: Path | None, row: dict) -> list[Path] | None:
+    """Returns ordered per-chain `.a3m` paths from unified `msa_cache/chains/` if 100% present."""
+    if not chains_dir or not chains_dir.exists():
+        return None
+    paths: list[Path] = []
+    for col in ("antigen_seq", "heavy_seq", "light_seq"):
+        s = (row.get(col) or "").strip()
+        if not s:
+            continue
+        p = chains_dir / f"{seq_hash(s)}.a3m"
+        if not p.exists() or p.stat().st_size <= 10:
+            return None
+        paths.append(p)
+    return paths if paths else None
+
+
 def resolve_cached_msa(msa_dir: Path | None, complex_id: str) -> Path | None:
     if not msa_dir or not msa_dir.exists():
         return None
@@ -108,6 +182,7 @@ def verify_cached_msas_for_slice(
     drive_out: Path,
     msa_dir: Path,
     strict: bool = True,
+    chains_dir: Path | None = None,
 ) -> dict:
     pending = []
     missing = []
@@ -116,13 +191,16 @@ def verify_cached_msas_for_slice(
         if (drive_out / cid / "done.flag").exists():
             continue
         pending.append(cid)
-        if resolve_cached_msa(msa_dir, cid) is None:
+        has_unified = has_all_chain_msas(chains_dir, r) is not None
+        has_legacy = resolve_cached_msa(msa_dir, cid) is not None
+        if not has_unified and not has_legacy:
             missing.append(cid)
 
     if strict and missing:
         raise RuntimeError(
             f"Missing pre-computed .a3m for {len(missing)}/{len(pending)} pending complexes "
-            f"(first 5: {missing[:5]}) in {msa_dir}. Run Modal `stage=prep_cpu` BEFORE starting A100!"
+            f"(first 5: {missing[:5]}) in unified {chains_dir} or {msa_dir}. "
+            "Run Modal `stage=prep_cpu` / `stage=msa_cpu` BEFORE starting A100!"
         )
     return {
         "total_in_slice": len(rows),
@@ -228,12 +306,15 @@ def audit_drive_checkpoints(csv_path: Path, drive_root: Path) -> dict:
 def run_prep_cpu_mode(args) -> None:
     drive_out = Path(args.drive_out) if args.drive_out else (Path(args.drive_root) / "colabfold")
     msa_dir = Path(args.msa_dir) if args.msa_dir else (Path(args.drive_root) / "msa_cache" / "colabfold")
+    chains_dir = Path(args.chains_dir) if args.chains_dir else (Path(args.drive_root) / "msa_cache" / "chains")
     weights_dir = Path(args.weights_dir) if args.weights_dir else (Path(args.drive_root) / "weights" / "colabfold")
 
     with open(args.csv, encoding="utf-8") as f:
         rows = list(csv.DictReader(f))[args.start_idx : args.start_idx + args.limit]
 
-    msa_status = verify_cached_msas_for_slice(rows, drive_out, msa_dir, strict=args.strict_cached_msa)
+    msa_status = verify_cached_msas_for_slice(
+        rows, drive_out, msa_dir, strict=args.strict_cached_msa, chains_dir=chains_dir
+    )
 
     weights_downloaded = False
     if args.download_weights:
@@ -248,6 +329,7 @@ def run_prep_cpu_mode(args) -> None:
             {
                 "READY_FOR_A100": len(msa_status["missing_ids"]) == 0,
                 **msa_status,
+                "chains_dir": str(chains_dir),
                 "weights_dir": str(weights_dir),
                 "weights_cached": weights_dir.exists() and any(weights_dir.iterdir()),
                 "weights_downloaded_now": weights_downloaded,
@@ -260,6 +342,7 @@ def run_prep_cpu_mode(args) -> None:
 def run_fold_mode(args) -> None:
     drive_out = Path(args.drive_out) if args.drive_out else (Path(args.drive_root) / "colabfold")
     msa_dir = Path(args.msa_dir) if args.msa_dir else (Path(args.drive_root) / "msa_cache" / "colabfold")
+    chains_dir = Path(args.chains_dir) if args.chains_dir else (Path(args.drive_root) / "msa_cache" / "chains")
     weights_dir = Path(args.weights_dir) if args.weights_dir else (Path(args.drive_root) / "weights" / "colabfold")
 
     with open(args.csv, encoding="utf-8") as f:
@@ -267,7 +350,9 @@ def run_fold_mode(args) -> None:
 
     # Strict pre-flight gate BEFORE GPU check/work: zero A100 idle wait on MMseqs2!
     if args.strict_cached_msa:
-        preflight = verify_cached_msas_for_slice(rows, drive_out, msa_dir, strict=True)
+        preflight = verify_cached_msas_for_slice(
+            rows, drive_out, msa_dir, strict=True, chains_dir=chains_dir
+        )
         print(f"[Colab A100 Gate OK] {preflight}")
 
     if not args.skip_gpu_check:
@@ -296,19 +381,30 @@ def run_fold_mode(args) -> None:
         shutil.rmtree(local_dir, ignore_errors=True)
         local_dir.mkdir(parents=True, exist_ok=True)
 
-        cached_a3m = resolve_cached_msa(msa_dir, cid)
-        if cached_a3m is not None:
-            input_path = local_dir / f"{cid}.a3m"
-            shutil.copy2(cached_a3m, input_path)
-            print(f"[{idx}] Using cached Drive MSA for {cid}: {cached_a3m}")
-        else:
-            seqs = [r["antigen_seq"].strip(), r["heavy_seq"].strip()]
+        chain_paths = has_all_chain_msas(chains_dir, r)
+        if chain_paths is not None:
+            cseqs = [r["antigen_seq"].strip(), r["heavy_seq"].strip()]
             light = (r.get("light_seq") or "").strip()
             if light:
-                seqs.append(light)
-            input_path = local_dir / f"{cid}.fasta"
-            input_path.write_text(f">{cid}\n{':'.join(seqs)}\n", encoding="utf-8")
-            print(f"[{idx}] No cached MSA found; querying MMseqs2 server for {cid}...")
+                cseqs.append(light)
+            chain_texts = [p.read_text(encoding="utf-8") for p in chain_paths]
+            input_path = local_dir / f"{cid}.a3m"
+            input_path.write_text(assemble_colabfold_multimer_a3m(cseqs, chain_texts), encoding="utf-8")
+            print(f"[{idx}] Assembled multimer MSA in /tmp from unified chains/ for {cid}")
+        else:
+            cached_a3m = resolve_cached_msa(msa_dir, cid)
+            if cached_a3m is not None:
+                input_path = local_dir / f"{cid}.a3m"
+                shutil.copy2(cached_a3m, input_path)
+                print(f"[{idx}] Using cached legacy Drive MSA for {cid}: {cached_a3m}")
+            else:
+                seqs = [r["antigen_seq"].strip(), r["heavy_seq"].strip()]
+                light = (r.get("light_seq") or "").strip()
+                if light:
+                    seqs.append(light)
+                input_path = local_dir / f"{cid}.fasta"
+                input_path.write_text(f">{cid}\n{':'.join(seqs)}\n", encoding="utf-8")
+                print(f"[{idx}] No cached MSA found; querying MMseqs2 server for {cid}...")
 
         cmd = [
             "colabfold_batch",
@@ -384,7 +480,8 @@ def main():
     ap.add_argument("--csv", required=True, help="Path to complexes CSV")
     ap.add_argument("--drive_root", default=".", help="Root folder containing boltz2/, openfold3/, chai1/, colabfold/")
     ap.add_argument("--drive_out", default="", help="Override output folder for colabfold (defaults to <drive_root>/colabfold)")
-    ap.add_argument("--msa_dir", default="", help="Pre-computed ColabFold .a3m cache dir (defaults to <drive_root>/msa_cache/colabfold)")
+    ap.add_argument("--msa_dir", default="", help="Legacy ColabFold multimer .a3m dir (defaults to <drive_root>/msa_cache/colabfold)")
+    ap.add_argument("--chains_dir", default="", help="Unified single-chain .a3m cache dir (defaults to <drive_root>/msa_cache/chains)")
     ap.add_argument("--weights_dir", default="", help="Cached AF2-Multimer v3 params dir (defaults to <drive_root>/weights/colabfold)")
     ap.add_argument("--download_weights", action="store_true", help="Download AF2-Multimer v3 weights in --mode prep_cpu")
     ap.add_argument("--strict_cached_msa", action=argparse.BooleanOptionalAction, default=True, help="Refuse A100 fold if any pending complex lacks cached .a3m")

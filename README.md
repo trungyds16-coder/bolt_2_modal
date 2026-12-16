@@ -1,13 +1,13 @@
-# Ab-Ag 4-Model Strict 1-Platform-1-Model Pipeline (v2.4)
+# Ab-Ag 4-Model Strict 1-Platform-1-Model Pipeline (v2.5 — Unified Single-MSA SSoT)
 
-Commercial-clean, Q1-grade multi-model structural consensus & Ground-Truth DockQ pipeline for Viral Antigen–Antibody / Nanobody complexes with **strict CPU-Prep vs Zero-Wait Pure-GPU** gates across 4 dedicated platforms:
+Commercial-clean, Q1-grade multi-model structural consensus & Ground-Truth DockQ pipeline for Viral Antigen–Antibody / Nanobody complexes with **ONE canonical MSA cache (`msa_cache/chains/{sha}.a3m`)** and **strict CPU-Prep vs Zero-Wait Pure-GPU** gates across 4 dedicated platforms:
 
 | Platform | Dedicated Model / Role | Quota / Budget |
 | :--- | :--- | :--- |
-| **1. NVIDIA BioNeMo NIM** (GitHub Actions CPU) | **100% Boltz-2** (`41` Tier-2 via `boltz_2` + `150` Tier-1 via [`scripts/run_boltz2_nim_csv.py`](scripts/run_boltz2_nim_csv.py)) | Free `1,000` credits (`$0` GPU) |
-| **2. Modal** (GitHub Actions) | **`prep_cpu`** (OpenFold3 `<0.5.0` weights + unified CPU MSA cache synced to Drive for ALL models) + **100% OpenFold3** (`A100-80GB`, CPU pre-flight verified) | `$30/mo × 2` (`$0` GPU during prep) |
-| **3. Lightning AI Studio** | **100% Chai-1** ([`scripts/lightning_gpu_companion.py`](scripts/lightning_gpu_companion.py): `--mode prep_cpu` on CPU Studio → `--mode fold` on GPU Studio) | `$25` M1 + `$15` M2 (`$2.71/hr`) |
-| **4. Google Colab Pro** | **100% AF2-Multimer v3** ([`scripts/colab_a100_companion.py`](scripts/colab_a100_companion.py): `--mode prep_cpu` → `--mode fold --strict_cached_msa --num_relax 1`) + `--mode audit` + `--mode analyze` | `200 CU/mo` + free CPU |
+| **1. NVIDIA BioNeMo NIM** (GitHub Actions CPU) | **100% Boltz-2** (`41` Tier-2 via `boltz_2` + `130` Tier-1 via [`scripts/run_boltz2_nim_csv.py`](scripts/run_boltz2_nim_csv.py); reuses `msa_cache/chains/` capped `<= 500` seqs) | Free `1,000` credits (`$0` GPU) |
+| **2. Modal** (GitHub Actions) | **`prep_cpu`** (OpenFold3 `<0.5.0` weights + unified `msa_cache/chains/{sha}.a3m` SSoT importing Drive + legacy NVIDIA NIM Part A/B/C `_msa_cache`) + **100% OpenFold3** (`A100-80GB`, CPU pre-flight verified) | `$30/mo × 2` (`$0` GPU during prep) |
+| **3. Lightning AI Studio** | **100% Chai-1** ([`scripts/lightning_gpu_companion.py`](scripts/lightning_gpu_companion.py): `--mode prep_cpu` pulls `msa_cache/chains/` & builds local `.aligned.pqt` → `--mode fold` on GPU Studio) | `$25` M1 + `$15` M2 (`$2.71/hr`) |
+| **4. Google Colab Pro** | **100% AF2-Multimer v3** ([`scripts/colab_a100_companion.py`](scripts/colab_a100_companion.py): `--mode prep_cpu` checks `msa_cache/chains/` → `--mode fold --strict_cached_msa` assembles multimer `.a3m` in `/tmp` on A100) + `--mode audit` + `--mode analyze` | `200 CU/mo` + free CPU |
 
 > See [`AUDIT_REPORT.md`](AUDIT_REPORT.md) for the v1→v2 audit and [`AUDIT_PROMPT_v2.1.md`](AUDIT_PROMPT_v2.1.md) for the Q1 peer-review checklist.
 
@@ -41,25 +41,25 @@ Commercial-clean, Q1-grade multi-model structural consensus & Ground-Truth DockQ
 1. Let `boltz_2` finish `159/159` for Tier 2, then import **only `seed_42`** via [`.github/workflows/run_boltz2_nim_csv.yml`](.github/workflows/run_boltz2_nim_csv.yml) (`mode=import_legacy_nim`, `csv_path=data/complexes_41.csv`, `limit=41`), and disable the cron in `boltz_2`.
 2. Run Tier 1 (`data/complexes_viral_150.csv`) via `run_boltz2_nim_csv.yml` (`mode=predict`, `limit=25`).
 
-### Step C — 1-Shot CPU Prep on Modal (`$0` GPU)
-Dispatch [`.github/workflows/run_modal.yml`](.github/workflows/run_modal.yml) with `stage=prep_cpu`, `start_idx=0`, `limit=150`:
+### Step C — 1-Shot Unified MSA CPU Prep on Modal (`$0` GPU)
+Dispatch [`.github/workflows/run_modal.yml`](.github/workflows/run_modal.yml) with `stage=prep_cpu`, `start_idx=0`, `limit=130`:
 - Downloads & pins `openfold3<0.5.0` (`2021-09-30` cutoff).
-- Pre-computes all deduplicated MSAs once on CPU, converts to OpenFold3 `.a3m`, Chai-1 `.aligned.pqt`, and ColabFold multimer `.a3m`, and syncs `msa_cache/{chains,chai1,colabfold}/` to Drive.
+- Auto-imports existing Drive `msa_cache/chains/*.a3m` AND legacy NVIDIA NIM Part A/B/C `_msa_cache/*.json`, fetches only missing chains once on CPU, and checkpoints every 10 chains into the **single unified Drive cache** `AbAg_Consensus_42/msa_cache/chains/{sha}.a3m` shared by all 4 models (zero duplicate Drive folders!).
 
 ### Step D — Prep-First, Pure-GPU Folding (Zero Overlap)
-- **Modal (`run_modal.yml`, `stage=openfold3`, `limit=20`):** CPU pre-flight gate verifies 100% of weights + `.a3m` before starting `A100-80GB`.
+- **Modal (`run_modal.yml`, `stage=openfold3`, `limit=20`):** CPU pre-flight gate verifies 100% of weights + `msa_cache/chains/` before starting `A100-80GB`.
 - **Lightning AI (Chai-1 dedicated, `$25` M1 + `$15` M2 @ `$2.71/hr`):**
   ```bash
-  # 1. CPU Studio ($0 GPU): download weights + pull .aligned.pqt MSAs from Drive
+  # 1. CPU Studio ($0 GPU): download weights, pull msa_cache/chains/, convert local .aligned.pqt (.done_<hash>)
   python scripts/lightning_gpu_companion.py --mode prep_cpu --csv data/complexes_viral_150.csv
-  # 2. Switch to GPU Studio: pure GPU fold (refuses to run if weights or MSAs missing)
+  # 2. Switch to GPU Studio: pure GPU fold (refuses to run if weights or .done_<hash> missing)
   python scripts/lightning_gpu_companion.py --mode fold --csv data/complexes_viral_150.csv --start_idx 0 --limit 150
   ```
 - **Colab Pro (AF2-Multimer v3 dedicated, `200 CU/mo`):**
   ```bash
-  # 1. Free Colab CPU: verify 100% cached .a3m & pre-cache AF2 params
+  # 1. Free Colab CPU: verify 100% unified msa_cache/chains/ & pre-cache AF2 params
   python scripts/colab_a100_companion.py --mode prep_cpu --csv data/complexes_viral_150.csv --drive_root /content/drive/MyDrive/AbAg_Consensus_42 --download_weights
-  # 2. Colab Pro A100: pure GPU fold (--strict_cached_msa + --num_relax 1, ~2-2.5h < 3h per 35 complexes)
+  # 2. Colab Pro A100: assembles multimer .a3m in /tmp on the fly + pure GPU fold (< 3h per 35 complexes)
   python scripts/colab_a100_companion.py --mode fold --csv data/complexes_viral_150.csv --drive_root /content/drive/MyDrive/AbAg_Consensus_42 --start_idx 0 --limit 35 --num_relax 1
   ```
 

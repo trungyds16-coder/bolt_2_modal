@@ -508,3 +508,78 @@ def test_modal_and_colab_preflight_gates(tmp_path: Path):
     assert res_cf["cached_msas_ready"] == 1 and res_cf["missing_ids"] == []
 
 
+def test_unified_single_msa_ssot_roundtrip_and_guards(tmp_path: Path):
+    # 1. Legacy NVIDIA NIM JSON -> unified canonical .a3m (dedup + query first + length filter)
+    q = "ACDEF"
+    nim_json = {
+        "Uniref30_2302": {
+            "a3m": {
+                "format": "a3m",
+                "alignment": ">101\nACDEF\n>hit1\nACaaDYF\n>bad_len\nAC\n>hit1_dup\nACaaDYF\n",
+                "rank": 0,
+            }
+        },
+        "colabfold_envdb_202108": {
+            "a3m": {
+                "format": "a3m",
+                "alignment": ">101\nACDEF\n>env1\nACDHF\n",
+                "rank": 0,
+            }
+        },
+    }
+    a3m_out = mp.nim_msa_json_to_a3m(nim_json, q)
+    recs = mp.parse_a3m_records(a3m_out)
+    assert recs[0] == ("101", "ACDEF")
+    assert [s for _, s in recs] == ["ACDEF", "ACaaDYF", "ACDHF"]
+
+    # 2. Unified .a3m -> Boltz-2 NIM JSON strictly capped <= max_seqs (e.g. 5 out of 20)
+    many_hits = [">101\nACDEF"] + [f">h{i}\n{chr(65 + (i % 20))}CDEF" for i in range(1, 20)]
+    big_a3m = "\n".join(many_hits) + "\n"
+    nim_capped = nim.a3m_to_nim_msa_dict(big_a3m, q, max_seqs=5)
+    capped_a3m = nim_capped["Uniref30_2302"]["a3m"]["alignment"]
+    assert len(nim.parse_a3m_records(capped_a3m)) == 5
+    # Round-trip back to canonical .a3m preserves all 5 records
+    assert len(mp.parse_a3m_records(nim.nim_msa_json_to_a3m(nim_capped, q))) == 5
+
+    # 3. Colab Pro verifies & assembles multimer .a3m directly from unified chains/ (empty colabfold/)
+    drive_cf = tmp_path / "cf_out"
+    empty_cf_msa = tmp_path / "empty_colabfold_msa"
+    chains_dir = tmp_path / "chains"
+    drive_cf.mkdir()
+    empty_cf_msa.mkdir()
+    chains_dir.mkdir()
+    for col in ("antigen_seq", "heavy_seq"):
+        seq = SAMPLE_VHH[col]
+        (chains_dir / f"{cc.seq_hash(seq)}.a3m").write_text(f">101\n{seq}\n>h1\n{seq}\n", encoding="utf-8")
+    res_uni = cc.verify_cached_msas_for_slice(
+        [SAMPLE_VHH], drive_cf, empty_cf_msa, strict=True, chains_dir=chains_dir
+    )
+    assert res_uni["cached_msas_ready"] == 1
+    chain_paths = cc.has_all_chain_msas(chains_dir, SAMPLE_VHH)
+    assert chain_paths is not None and len(chain_paths) == 2
+    multi_a3m = cc.assemble_colabfold_multimer_a3m(
+        [SAMPLE_VHH["antigen_seq"], SAMPLE_VHH["heavy_seq"]],
+        [p.read_text(encoding="utf-8") for p in chain_paths],
+    )
+    assert f"#{len(SAMPLE_VHH['antigen_seq'])},{len(SAMPLE_VHH['heavy_seq'])}\t1,1" in multi_a3m
+
+    # 4. Lightning AI verify_local_ready enforces .done_<hash> when chains/ exists
+    w_chai = tmp_path / "w_chai"
+    (w_chai / "models_v2").mkdir(parents=True)
+    for i in range(6):
+        (w_chai / "models_v2" / f"m{i}.pt").write_text("pt", encoding="utf-8")
+    (w_chai / "conformers_v1.apkl").write_text("apkl", encoding="utf-8")
+    m_root = tmp_path / "m_root"
+    (m_root / "chains").mkdir(parents=True)
+    (m_root / "chai1").mkdir(parents=True)
+    (m_root / "chai1" / "dummy.aligned.pqt").write_text("pqt", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match=r"\.done_<hash>"):
+        lg.verify_local_ready("chai1", w_chai, m_root, [SAMPLE_VHH], msa_mode="cpu_cached")
+
+    for col in ("antigen_seq", "heavy_seq"):
+        h = lg.seq_hash(SAMPLE_VHH[col])
+        (m_root / "chai1" / f".done_{h}").write_text("ok", encoding="utf-8")
+    assert lg.verify_local_ready("chai1", w_chai, m_root, [SAMPLE_VHH], msa_mode="cpu_cached")["weights_ok"] is True
+
+

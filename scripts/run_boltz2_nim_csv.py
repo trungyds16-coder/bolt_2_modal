@@ -1,10 +1,12 @@
 """
-NVIDIA BioNeMo NIM Boltz-2 Runner & Legacy Seed Importer (v2.3 — $0 GPU).
+NVIDIA BioNeMo NIM Boltz-2 Runner & Legacy Seed Importer (v2.5 — Unified Single-MSA SSoT).
 
 Runs on GitHub Actions CPU (or local CPU) using free NVIDIA NIM credits:
   1. `--mode predict`:
-       - Deduplicates all unique chains via SHA-256 and queries NVIDIA MSA-Search NIM once per sequence
-       - Caches MSAs on Drive (`msa_cache/nim/msa_<hash>.json`)
+       - Pulls unified canonical `msa_cache/chains/{sha}.a3m` from Drive FIRST (0 NVIDIA MSA credits!)
+       - Converts `.a3m` offline -> Boltz-2 NIM JSON capped strictly <= 500 seqs (`NIM_GLOBAL_MAX_MSA_DEPTH`)
+       - Only calls NVIDIA MSA-Search NIM if a chain `.a3m` is missing (unless `--strict_cached_msa`),
+         then converts & exports the new `.a3m` back to Drive `msa_cache/chains/{sha}.a3m`
        - Calls NVIDIA Boltz-2 NIM (supports Fab, VHH without light chain, and N343 NAG-NAG-FUC glycan)
        - Writes `{cid}_model_{i}.cif` + `confidence_{cid}_model_{i}.json` (matching analyze_consensus.py)
        - Atomic two-phase upload to `{remote_root}/boltz2/{cid}/` + `done.flag`
@@ -25,6 +27,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -199,6 +202,96 @@ def _extract_msa_dict(msa_resp: dict[str, Any]) -> dict[str, Any]:
         if out:
             return out
     raise ValueError(f"Unrecognized MSA response schema. Keys: {list(msa_resp.keys())}")
+
+
+def parse_a3m_records(a3m_text: str) -> list[tuple[str, str]]:
+    records: list[tuple[str, str]] = []
+    header: str | None = None
+    buf: list[str] = []
+    for raw in a3m_text.splitlines():
+        line = raw.strip().replace("\x00", "")
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(">"):
+            if header is not None and buf:
+                records.append((header, "".join(buf)))
+            header = line[1:].strip()
+            buf = []
+        else:
+            buf.append(line)
+    if header is not None and buf:
+        records.append((header, "".join(buf)))
+    return records
+
+
+def nim_msa_json_to_a3m(msa_dict: dict[str, Any], query_seq: str) -> str:
+    """Converts NVIDIA MSA-Search NIM JSON into canonical single-chain `.a3m`."""
+    q_clean = query_seq.strip()
+    if not q_clean:
+        raise ValueError("query_seq must be non-empty")
+
+    alignments = msa_dict.get("alignments") if isinstance(msa_dict.get("alignments"), dict) else msa_dict
+    if not isinstance(alignments, dict) or not alignments:
+        raise ValueError("Invalid NIM MSA JSON: missing alignments mapping")
+
+    db_keys = list(alignments.keys())
+    if len(db_keys) > 1:
+        db_keys = [k for k in db_keys if k.lower() != "colabfold"]
+    db_keys.sort(key=lambda k: (0 if "uniref" in k.lower() else 1, k.lower()))
+
+    merged: list[tuple[str, str]] = [("101", q_clean)]
+    seen = {q_clean}
+    for db_name in db_keys:
+        fmt_map = alignments.get(db_name)
+        if not isinstance(fmt_map, dict):
+            continue
+        rec = None
+        for fk, rv in fmt_map.items():
+            if fk.lower() == "a3m":
+                rec = rv
+                break
+        if rec is None:
+            continue
+        a3m_raw = rec.get("alignment", "") if isinstance(rec, dict) else (rec if isinstance(rec, str) else "")
+        if not a3m_raw:
+            continue
+        for hdr, hseq in parse_a3m_records(a3m_raw):
+            aligned_cols = re.sub(r"[a-z]", "", hseq)
+            if len(aligned_cols) != len(q_clean) or hseq in seen:
+                continue
+            seen.add(hseq)
+            merged.append((hdr, hseq))
+
+    return "\n".join(f">{h}\n{s}" for h, s in merged) + "\n"
+
+
+def a3m_to_nim_msa_dict(a3m_text: str, query_seq: str, max_seqs: int = 500) -> dict[str, Any]:
+    """Converts unified `.a3m` into Boltz-2 NIM `msa` JSON capped strictly <= `max_seqs` (default 500)."""
+    q_clean = query_seq.strip()
+    if not q_clean:
+        raise ValueError("query_seq must be non-empty")
+    cap = max(1, int(max_seqs))
+    records: list[tuple[str, str]] = [("101", q_clean)]
+    seen = {q_clean}
+    for hdr, hseq in parse_a3m_records(a3m_text):
+        if len(records) >= cap:
+            break
+        aligned_cols = re.sub(r"[a-z]", "", hseq)
+        if len(aligned_cols) != len(q_clean) or hseq in seen:
+            continue
+        seen.add(hseq)
+        records.append((hdr, hseq))
+
+    trimmed = "\n".join(f">{h}\n{s}" for h, s in records) + "\n"
+    return {
+        "Uniref30_2302": {
+            "a3m": {
+                "format": "a3m",
+                "alignment": trimmed,
+                "rank": 0,
+            }
+        }
+    }
 
 
 def build_nim_payload(
@@ -381,12 +474,12 @@ def _nim_post_with_retry(
     raise RuntimeError(f"[{label}] Failed after {max_retries} attempts: {last_err}")
 
 
-def _sync_nim_msa_cache(local_cache_dir: Path, direction: str) -> None:
+def _sync_unified_msa_chains(local_chains_dir: Path, direction: str) -> None:
     conf_path = None
     try:
         conf_path, remote_root = _write_rclone_conf()
-        src = f"{remote_root}/msa_cache/nim" if direction == "pull" else str(local_cache_dir)
-        dst = str(local_cache_dir) if direction == "pull" else f"{remote_root}/msa_cache/nim"
+        src = f"{remote_root}/msa_cache/chains" if direction == "pull" else str(local_chains_dir)
+        dst = str(local_chains_dir) if direction == "pull" else f"{remote_root}/msa_cache/chains"
         subprocess.run(
             ["rclone", "copy", src, dst, "--config", conf_path, "--ignore-existing"],
             capture_output=True,
@@ -409,11 +502,11 @@ def run_predict_mode(args) -> None:
     if not rows:
         raise ValueError(f"Empty slice start_idx={args.start_idx}, limit={args.limit}")
 
-    msa_cache_dir = Path("/tmp/nim_msa_cache")
-    msa_cache_dir.mkdir(parents=True, exist_ok=True)
-    _sync_nim_msa_cache(msa_cache_dir, "pull")
+    msa_chains_dir = Path("/tmp/msa_chains_cache")
+    msa_chains_dir.mkdir(parents=True, exist_ok=True)
+    _sync_unified_msa_chains(msa_chains_dir, "pull")
 
-    # Pre-filter pending complexes before querying MSAs
+    # Pre-filter pending complexes before loading/fetching MSAs
     pending_rows = []
     for r in rows:
         cid = r["complex_id"].strip()
@@ -435,12 +528,23 @@ def run_predict_mode(args) -> None:
                 unique_seqs[seq_hash(s)] = s
 
     msa_map: dict[str, dict[str, Any]] = {}
+    reused_unified = 0
+    fetched_nim = 0
     for h, seq in unique_seqs.items():
-        cpath = msa_cache_dir / f"msa_{h}.json"
-        if cpath.exists() and cpath.stat().st_size > 50:
-            msa_map[seq] = json.loads(cpath.read_text(encoding="utf-8"))
+        a3m_path = msa_chains_dir / f"{h}.a3m"
+        if a3m_path.exists() and a3m_path.stat().st_size > 10:
+            a3m_text = a3m_path.read_text(encoding="utf-8")
+            msa_map[seq] = a3m_to_nim_msa_dict(a3m_text, seq, max_seqs=args.max_msa_seqs)
+            reused_unified += 1
             continue
-        print(f"[MSA-Search NIM] Fetching MSA for {h} ({len(seq)} aa)...")
+
+        if args.strict_cached_msa:
+            raise RuntimeError(
+                f"Missing unified chain MSA msa_cache/chains/{h}.a3m (--strict_cached_msa is enabled). "
+                "Run Modal `stage=msa_cpu` first!"
+            )
+
+        print(f"[MSA-Search NIM] Fetching missing chain MSA for {h} ({len(seq)} aa)...")
         msa_payload = {
             "sequence": seq,
             "e_value": 0.0001,
@@ -451,11 +555,17 @@ def run_predict_mode(args) -> None:
         }
         raw = _nim_post_with_retry(MSA_URL, msa_payload, api_key, label=f"MSA:{h}")
         msa_dict = _extract_msa_dict(raw)
-        cpath.write_text(json.dumps(msa_dict), encoding="utf-8")
-        msa_map[seq] = msa_dict
+        unified_a3m = nim_msa_json_to_a3m(msa_dict, seq)
+        a3m_path.write_text(unified_a3m, encoding="utf-8")
+        _sync_unified_msa_chains(msa_chains_dir, "push")
+        msa_map[seq] = a3m_to_nim_msa_dict(unified_a3m, seq, max_seqs=args.max_msa_seqs)
+        fetched_nim += 1
         time.sleep(2.0)
 
-    _sync_nim_msa_cache(msa_cache_dir, "push")
+    print(
+        f"[Unified MSA Summary] unique_chains={len(unique_seqs)}, "
+        f"reused_unified={reused_unified} (0 NIM credits), fetched_nim={fetched_nim}"
+    )
 
     t_start = time.time()
     max_sec = args.max_runtime_minutes * 60 if args.max_runtime_minutes > 0 else 0
@@ -557,6 +667,7 @@ def main():
     ap.add_argument("--diffusion_samples", type=int, default=5)
     ap.add_argument("--recycling_steps", type=int, default=6)
     ap.add_argument("--max_msa_seqs", type=int, default=500)
+    ap.add_argument("--strict_cached_msa", action=argparse.BooleanOptionalAction, default=False, help="Require unified msa_cache/chains/{sha}.a3m without calling MSA-Search NIM")
     ap.add_argument("--max_runtime_minutes", type=int, default=300)
     ap.add_argument("--legacy_remote_dir", default="02_predictions_v54_nim")
     ap.add_argument("--legacy_root_folder_id", default="1_IaH_lIJRPF2tfBz_8Z6fmfQKJRJD7Hb")
