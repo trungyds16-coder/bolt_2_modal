@@ -1,0 +1,79 @@
+name: Run Boltz-2 on NVIDIA NIM (CSV Batch & Legacy Importer)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "predict (Tier 1 CSV via NIM API) or import_legacy_nim (import seed_42 from Tier 2)"
+        required: true
+        type: choice
+        default: "predict"
+        options:
+          - predict
+          - import_legacy_nim
+      csv_path:
+        description: "Path to complexes CSV in repo"
+        required: true
+        default: "data/complexes_viral_150.csv"
+      start_idx:
+        description: "0-based start row index"
+        required: true
+        default: "0"
+      limit:
+        description: "Number of complexes in this dispatch"
+        required: true
+        default: "25"
+      recycling_steps:
+        description: "NIM recycling steps (1..6, default 6)"
+        required: true
+        default: "6"
+      diffusion_samples:
+        description: "NIM diffusion samples (1..5, default 5)"
+        required: true
+        default: "5"
+      legacy_remote_dir:
+        description: "Legacy NIM Drive subfolder (used by import_legacy_nim)"
+        required: false
+        default: "02_predictions_v54_nim"
+      legacy_root_folder_id:
+        description: "Legacy Drive root folder ID (optional, used by import_legacy_nim)"
+        required: false
+        default: "1_IaH_lIJRPF2tfBz_8Z6fmfQKJRJD7Hb"
+
+concurrency:
+  group: boltz2-nim-csv
+  cancel-in-progress: false
+
+jobs:
+  run-nim-boltz2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install rclone & requests
+        run: |
+          curl -fsSL --retry 3 https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip
+          unzip -q /tmp/rclone.zip -d /tmp/rclone_unzip
+          sudo mv /tmp/rclone_unzip/*/rclone /usr/local/bin/rclone
+          sudo chmod +x /usr/local/bin/rclone
+          rm -rf /tmp/rclone.zip /tmp/rclone_unzip
+          pip install --upgrade requests
+      - name: Run NVIDIA NIM Boltz-2 CSV Batch
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          RCLONE_CONF_TEXT: ${{ secrets.RCLONE_CONF_TEXT }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          RCLONE_REMOTE: ${{ secrets.RCLONE_REMOTE }}
+        run: |
+          python -u scripts/run_boltz2_nim_csv.py \
+            --mode "${{ inputs.mode }}" \
+            --csv "${{ inputs.csv_path }}" \
+            --start_idx "${{ inputs.start_idx }}" \
+            --limit "${{ inputs.limit }}" \
+            --recycling_steps "${{ inputs.recycling_steps }}" \
+            --diffusion_samples "${{ inputs.diffusion_samples }}" \
+            --legacy_remote_dir "${{ inputs.legacy_remote_dir }}" \
+            --legacy_root_folder_id "${{ inputs.legacy_root_folder_id }}"

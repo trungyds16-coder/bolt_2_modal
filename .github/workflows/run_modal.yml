@@ -1,32 +1,20 @@
-name: Run Ab-Ag Consensus on Modal (Multi-Month)
+name: Run CPU Prep & OpenFold3 on Modal (Pure-GPU)
 
 on:
   workflow_dispatch:
     inputs:
       stage:
-        description: "Pipeline stage to run"
+        description: "Modal stage (prep_cpu prepares MSAs for ALL models; GPU runs OpenFold3 only)"
         required: true
         type: choice
+        default: "prep_cpu"
         options:
+          - prep_cpu
           - setup_weights
           - msa_cpu
-          - boltz2
           - openfold3
-          - colabfold
-          - chai1
-      model_filter:
-        description: "Weights/MSA target model (used by setup_weights & msa_cpu)"
-        required: true
-        type: choice
-        default: "boltz2"
-        options:
-          - boltz2
-          - openfold3
-          - colabfold
-          - chai1
-          - all
       msa_mode:
-        description: "MSA strategy (cpu_cached avoids GPU idle wait on MMseqs2)"
+        description: "cpu_cached (0s GPU network wait + CPU preflight gate) or inline_server fallback"
         required: true
         type: choice
         default: "cpu_cached"
@@ -34,25 +22,21 @@ on:
           - cpu_cached
           - inline_server
       start_idx:
-        description: "0-based start row index for multi-month batching (e.g. 0, 50, 75)"
+        description: "0-based start row index for batch slicing (e.g. 0, 20, 40)"
         required: true
         default: "0"
       limit:
-        description: "Number of complexes in this batch (1 for smoke test, 41 or 50-75 for batch)"
+        description: "Complexes in this dispatch (1 for smoke test, 20-25 for OpenFold3, 150 for prep_cpu)"
         required: true
-        default: "1"
+        default: "20"
       diffusion_samples:
-        description: "Diffusion samples for Boltz-2 / OpenFold3"
+        description: "Diffusion samples for OpenFold3"
         required: true
         default: "5"
       csv_path:
         description: "Path to complexes CSV in repo"
         required: true
         default: "data/complexes_41.csv"
-      boltz_drive_tar:
-        description: "Optional Drive path to boltz2_weights_cache.tar (only for setup_weights)"
-        required: false
-        default: ""
 
 concurrency:
   group: modal-${{ inputs.stage }}
@@ -61,7 +45,7 @@ concurrency:
 jobs:
   run-modal:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -69,17 +53,15 @@ jobs:
           python-version: "3.11"
       - name: Install Modal CLI
         run: pip install --upgrade modal
-      - name: Run Modal Batch Slice
+      - name: Run Modal Stage
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
         run: |
           modal run modal_pipeline.py \
             --stage "${{ inputs.stage }}" \
-            --model-filter "${{ inputs.model_filter }}" \
             --msa-mode "${{ inputs.msa_mode }}" \
             --start-idx "${{ inputs.start_idx }}" \
             --limit "${{ inputs.limit }}" \
             --diffusion-samples "${{ inputs.diffusion_samples }}" \
-            --csv-path "${{ inputs.csv_path }}" \
-            --boltz-drive-tar "${{ inputs.boltz_drive_tar }}"
+            --csv-path "${{ inputs.csv_path }}"
