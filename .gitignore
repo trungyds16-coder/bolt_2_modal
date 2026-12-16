@@ -1,0 +1,30 @@
+# Secrets & credentials (never commit)
+rclone.conf
+.env
+*token*.txt
+*secret*.json
+*credentials*.json
+*key*.json
+*.pem
+*.key
+
+# Heavy outputs, MSAs & model weights
+weights/
+outputs/
+msa_cache/
+*.tar
+*.tar.gz
+*.cif
+*.pdb
+*.a3m
+*.npz
+*.pt
+*.ckpt
+
+# Python & test caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+.DS_Store

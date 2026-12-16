@@ -1,0 +1,83 @@
+name: Run Ab-Ag Consensus on Modal
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Pipeline stage to run"
+        required: true
+        type: choice
+        options:
+          - setup_weights
+          - msa_cpu
+          - boltz2
+          - openfold3
+          - colabfold
+      model_filter:
+        description: "Weights/MSA target model (used by setup_weights & msa_cpu)"
+        required: true
+        type: choice
+        default: "boltz2"
+        options:
+          - boltz2
+          - openfold3
+          - colabfold
+          - all
+      msa_mode:
+        description: "MSA strategy (cpu_cached avoids GPU idle wait on MMseqs2)"
+        required: true
+        type: choice
+        default: "cpu_cached"
+        options:
+          - cpu_cached
+          - inline_server
+      limit:
+        description: "Number of complexes (start with 1 for smoke test, then 41)"
+        required: true
+        default: "1"
+      offset:
+        description: "Starting 0-based row offset in CSV (for batching)"
+        required: true
+        default: "0"
+      diffusion_samples:
+        description: "Diffusion samples for Boltz-2 / OpenFold3"
+        required: true
+        default: "5"
+      csv_path:
+        description: "Path to complexes CSV in repo"
+        required: true
+        default: "data/complexes_41.csv"
+      boltz_drive_tar:
+        description: "Optional Drive path to boltz2_weights_cache.tar (only for setup_weights)"
+        required: false
+        default: ""
+
+concurrency:
+  group: modal-${{ inputs.stage }}
+  cancel-in-progress: false
+
+jobs:
+  run-modal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Modal CLI
+        run: pip install --upgrade modal
+      - name: Run Modal Stage
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          modal run modal_pipeline.py \
+            --stage "${{ inputs.stage }}" \
+            --model-filter "${{ inputs.model_filter }}" \
+            --msa-mode "${{ inputs.msa_mode }}" \
+            --limit "${{ inputs.limit }}" \
+            --offset "${{ inputs.offset }}" \
+            --diffusion-samples "${{ inputs.diffusion_samples }}" \
+            --csv-path "${{ inputs.csv_path }}" \
+            --boltz-drive-tar "${{ inputs.boltz_drive_tar }}"
