@@ -590,3 +590,26 @@ def test_load_rows_from_csv_spec_all_tiers(monkeypatch):
     assert len(mp.load_rows_from_csv_spec("data/complexes_41.csv")) == 41
 
 
+def test_lightning_rclone_default_home_and_chai1_deps(tmp_path: Path, monkeypatch):
+    # Auto-detect ~/.config/rclone/rclone.conf when env vars are unset
+    monkeypatch.delenv("RCLONE_CONF_TEXT", raising=False)
+    monkeypatch.delenv("RCLONE_CONF", raising=False)
+    monkeypatch.delenv("RCLONE_REMOTE", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    rdir = tmp_path / ".config" / "rclone"
+    rdir.mkdir(parents=True)
+    rconf = rdir / "rclone.conf"
+    rconf.write_text("[gdrive_trung]\ntype = drive\ntoken = {}\n", encoding="utf-8")
+
+    cpath, rroot, cleanup = lg.resolve_rclone("", "")
+    assert cpath == str(rconf)
+    assert rroot == "gdrive_trung:AbAg_Consensus_42"
+    assert cleanup is False
+
+    # check_chai1_prep_deps catches missing rclone or pyarrow/fastparquet
+    with patch("scripts.lightning_gpu_companion.shutil.which", return_value="/usr/bin/rclone"):
+        with patch("scripts.lightning_gpu_companion.importlib.util.find_spec", return_value=None):
+            with pytest.raises(RuntimeError, match="pyarrow"):
+                lg.check_chai1_prep_deps()
+
+

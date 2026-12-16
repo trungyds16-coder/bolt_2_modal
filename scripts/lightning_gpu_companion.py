@@ -30,6 +30,7 @@ import configparser
 import csv
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -80,17 +81,27 @@ def decode_rclone_conf(raw_conf: str) -> tuple[str, str]:
 
 
 def resolve_rclone(rclone_conf_arg: str, rclone_remote_arg: str) -> tuple[str, str, bool]:
-    """Returns (conf_path, remote_root, should_cleanup)."""
+    """Returns (conf_path, remote_root, should_cleanup). Auto-checks ~/.config/rclone/rclone.conf as fallback."""
+    default_conf = Path.home() / ".config" / "rclone" / "rclone.conf"
+    chosen_file = None
     if rclone_conf_arg and Path(rclone_conf_arg).exists():
-        raw_txt = Path(rclone_conf_arg).read_text(encoding="utf-8")
+        chosen_file = Path(rclone_conf_arg)
+    elif not (os.environ.get("RCLONE_CONF_TEXT") or os.environ.get("RCLONE_CONF")) and default_conf.exists():
+        chosen_file = default_conf
+
+    if chosen_file is not None:
+        raw_txt = chosen_file.read_text(encoding="utf-8")
         _, detected = decode_rclone_conf(raw_txt)
         raw_rem = (rclone_remote_arg or os.environ.get("RCLONE_REMOTE") or f"{detected}:AbAg_Consensus_42").strip().rstrip("/")
         remote_root = f"{detected}:{raw_rem}" if ":" not in raw_rem else raw_rem
-        return rclone_conf_arg, remote_root, False
+        return str(chosen_file), remote_root, False
 
     raw = (os.environ.get("RCLONE_CONF_TEXT") or os.environ.get("RCLONE_CONF") or "").strip()
     if not raw:
-        raise RuntimeError("Provide --rclone_conf or set RCLONE_CONF_TEXT / RCLONE_CONF.")
+        raise RuntimeError(
+            "Missing Drive credentials! Set RCLONE_CONF_TEXT / RCLONE_CONF, pass --rclone_conf, "
+            "or save ~/.config/rclone/rclone.conf (see scripts/setup_lightning_chai1.sh)."
+        )
     conf_txt, detected = decode_rclone_conf(raw)
     fd, tmp_conf = tempfile.mkstemp(prefix="rclone_lt_", suffix=".conf")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -99,6 +110,17 @@ def resolve_rclone(rclone_conf_arg: str, rclone_remote_arg: str) -> tuple[str, s
     raw_rem = (rclone_remote_arg or os.environ.get("RCLONE_REMOTE") or f"{detected}:AbAg_Consensus_42").strip().rstrip("/")
     remote_root = f"{detected}:{raw_rem}" if ":" not in raw_rem else raw_rem
     return tmp_conf, remote_root, True
+
+
+def check_chai1_prep_deps() -> None:
+    """Fail-fast check ensuring rclone + pyarrow/fastparquet exist BEFORE running Chai-1 CPU prep."""
+    if not shutil.which("rclone"):
+        raise RuntimeError("Missing 'rclone' binary. Run `bash scripts/setup_lightning_chai1.sh` first!")
+    if not (importlib.util.find_spec("pyarrow") or importlib.util.find_spec("fastparquet")):
+        raise RuntimeError(
+            "Missing 'pyarrow' (required by `chai-lab a3m-to-pqt`). "
+            "Run `pip install pyarrow` or `bash scripts/setup_lightning_chai1.sh` first!"
+        )
 
 
 def remote_exists(conf_path: str, remote_root: str, rel_path: str, retries: int = 3) -> bool:
@@ -307,6 +329,7 @@ def verify_local_ready(
 def run_prep_cpu_mode(args, conf_path: str, remote_root: str, weights_dir: Path, msa_root: Path, rows: list[dict]) -> None:
     weights_dir.mkdir(parents=True, exist_ok=True)
     if args.model == "chai1":
+        check_chai1_prep_deps()
         print(f"[Lightning CPU Prep] Verifying/downloading Chai-1 weights into {weights_dir}...")
         env = {**os.environ, "CHAI_DOWNLOADS_DIR": str(weights_dir)}
         py_cmd = """

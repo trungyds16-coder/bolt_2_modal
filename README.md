@@ -50,6 +50,10 @@ Dispatch [`.github/workflows/run_modal.yml`](.github/workflows/run_modal.yml) wi
 - **Modal (`run_modal.yml`, `stage=openfold3`, `limit=20`):** CPU pre-flight gate verifies 100% of weights + `msa_cache/chains/` before starting `A100-80GB`.
 - **Lightning AI (Chai-1 dedicated, `$25` M1 + `$15` M2 @ `$2.71/hr`):**
   ```bash
+  # 0. One-time CPU Studio setup (installs rclone + chai_lab + pyarrow):
+  bash scripts/setup_lightning_chai1.sh
+  # Connect Drive once (same base64 secret as Modal's rclone-config, or save ~/.config/rclone/rclone.conf):
+  export RCLONE_CONF_TEXT="<base64_rclone_conf>"
   # 1. CPU Studio ($0 GPU): download weights, pull msa_cache/chains/, convert local .aligned.pqt (.done_<hash>)
   python scripts/lightning_gpu_companion.py --mode prep_cpu --csv data/complexes_viral_150.csv
   # 2. Switch to GPU Studio: pure GPU fold (refuses to run if weights or .done_<hash> missing)
