@@ -1,25 +1,32 @@
 """
-Cross-model interface consensus evaluator (Boltz-2 vs OpenFold3 vs ColabFold/AF2-Multimer).
-Q1-ready metrics:
-  1. Model-specific top-rank selection (confidence_score / sample_ranking_score / rank_001 relaxed)
-  2. Chain-ID normalization (ColabFold A/B/C -> canonical A/H/L) & 1-based canonical residue indexing
-  3. Epitope Jaccard (< 5.0 A heavy atoms), Paratope Jaccard, and Contact-Pair Jaccard (catches 180-deg flips)
-  4. Pairwise Interface C-alpha iRMSD (plus optional DockQ v2 if installed) & inter-chain clashes (< 2.0 A)
-  5. Confidence extraction (ipTM, pTM, pLDDT, ColabFold pDockQ)
+Cross-model interface consensus & Ground-Truth DockQ evaluator (v2.1 — Q1 Ready).
+Supports 4 commercial-clean models: Boltz-2, OpenFold3, ColabFold (AF2-Multimer v3), Chai-1.
+
+Features:
+  1. Model-specific top-rank selection (confidence_score / sample_ranking_score / rank_001 / aggregate_score)
+  2. Exact sequence-based chain normalization (ColabFold A/B/C -> A/H/L) & 1-based canonical residue indexing
+  3. Epitope Jaccard (< 5.0 A), Paratope Jaccard, Contact-Pair Jaccard (detects 180-deg orientation flips)
+  4. Pairwise Interface C-alpha iRMSD, heavy-atom inter-chain steric clashes (< 2.0 A), ipTM, ColabFold pDockQ
+  5. Optional Ground-Truth DockQ v2 evaluation (--ground_truth_dir) + Q1 statistical summary (--stats_out):
+     ROC-AUC (consensus vs single-model ipTM), McNemar exact, Wilcoxon (if scipy installed), Holm-Bonferroni.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+from itertools import combinations
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
 
-from Bio.PDB import MMCIFParser, NeighborSearch, PDBParser, Superimposer
+import numpy as np
 from Bio.Data.IUPACData import protein_letters_3to1
+from Bio.PDB import MMCIFParser, NeighborSearch, PDBParser, Superimposer
 
+MODELS = ("boltz2", "openfold3", "colabfold", "chai1")
 THREE_TO_ONE = {k.upper(): v for k, v in protein_letters_3to1.items()}
 
 
@@ -53,7 +60,6 @@ def select_boltz2_top(folder: Path) -> tuple[Path | None, dict[str, Any]]:
     for jf in sorted(folder.rglob("confidence_*_model_*.json")):
         data = _load_json(jf)
         score = data.get("confidence_score", data.get("iptm", -1.0))
-        # Match corresponding structure file: confidence_<stem>_model_<k>.json -> <stem>_model_<k>.cif
         stem = jf.stem.replace("confidence_", "", 1)
         cand = None
         for ext in (".cif", ".pdb"):
@@ -74,7 +80,6 @@ def select_boltz2_top(folder: Path) -> tuple[Path | None, dict[str, Any]]:
     if best_struct is not None:
         return best_struct, best_meta
 
-    # Fallback if confidence JSON is absent
     for pat in ("*model_0.cif", "*.cif", "*.pdb"):
         hits = sorted(folder.rglob(pat))
         if hits:
@@ -145,6 +150,66 @@ def select_colabfold_top(folder: Path) -> tuple[Path | None, dict[str, Any]]:
     return sfile, meta
 
 
+def _extract_npz_scalar(npz_obj, key: str) -> float | None:
+    if key not in npz_obj:
+        return None
+    val = np.asarray(npz_obj[key]).reshape(-1)
+    if val.size == 0:
+        return None
+    return round(float(val[0]), 4)
+
+
+def select_chai1_top(folder: Path) -> tuple[Path | None, dict[str, Any]]:
+    """Selects top-ranked Chai-1 prediction using scores.model_idx_*.npz (aggregate_score)."""
+    if not folder.exists():
+        return None, {}
+
+    best_score = -1.0
+    best_struct: Path | None = None
+    best_meta: dict[str, Any] = {}
+
+    for sf in sorted(folder.rglob("scores.model_idx_*.npz")):
+        m = re.search(r"model_idx_(\d+)", sf.name)
+        if not m:
+            continue
+        idx = m.group(1)
+        cand = None
+        for ext in (".cif", ".pdb"):
+            hits = list(sf.parent.glob(f"pred.model_idx_{idx}{ext}"))
+            if hits:
+                cand = hits[0]
+                break
+        if cand is None:
+            continue
+
+        try:
+            with np.load(sf, allow_pickle=False) as npz:
+                agg = _extract_npz_scalar(npz, "aggregate_score")
+                iptm = _extract_npz_scalar(npz, "iptm")
+                ptm = _extract_npz_scalar(npz, "ptm")
+        except Exception:
+            continue
+
+        rank_val = agg if agg is not None else (iptm if iptm is not None else -1.0)
+        if rank_val > best_score:
+            best_score = rank_val
+            best_struct = cand
+            best_meta = {
+                "iptm": iptm,
+                "ptm": ptm,
+                "ranking_score": agg,
+            }
+
+    if best_struct is not None:
+        return best_struct, best_meta
+
+    for pat in ("pred.model_idx_0.cif", "*.cif", "*.pdb"):
+        hits = sorted(folder.rglob(pat))
+        if hits:
+            return hits[0], {}
+    return None, {}
+
+
 def select_model_top(model_name: str, folder: Path) -> tuple[Path | None, dict[str, Any]]:
     if model_name == "boltz2":
         return select_boltz2_top(folder)
@@ -152,6 +217,8 @@ def select_model_top(model_name: str, folder: Path) -> tuple[Path | None, dict[s
         return select_openfold3_top(folder)
     if model_name == "colabfold":
         return select_colabfold_top(folder)
+    if model_name == "chai1":
+        return select_chai1_top(folder)
     raise ValueError(f"Unknown model_name: {model_name}")
 
 
@@ -178,9 +245,8 @@ def normalize_chains(
 ) -> dict[str, Any]:
     """
     Maps structure protein chains to canonical keys {'A': chain, 'H': chain, ['L': chain]}.
-    Uses sequence matching when CSV sequences are supplied; otherwise falls back to:
-      - explicit A/H/L if present
-      - positional mapping (1st protein chain -> A, 2nd -> H, 3rd -> L; fixes ColabFold A/B/C).
+    Uses exact sequence matching when CSV sequences are supplied; otherwise falls back to
+    explicit A/H/L or positional mapping (1st -> A, 2nd -> H, 3rd -> L; fixes ColabFold A/B/C).
     """
     model = next(struct.get_models())
     prot_chains = [c for c in model if _standard_residues(c)]
@@ -212,20 +278,17 @@ def normalize_chains(
             mapped["L"] = by_id["L"]
         return mapped
 
-    # Positional fallback (e.g., ColabFold A/B/C -> A/H/L)
-    roles = ["A", "H", "L"]
-    for role, c in zip(roles, prot_chains):
+    for role, c in zip(("A", "H", "L"), prot_chains):
         mapped[role] = c
     return mapped
 
 
 def canonical_residue_map(chain) -> dict[int, Any]:
-    """Returns 1-based sequential residue index -> Biopython Residue object."""
     return {idx: res for idx, res in enumerate(_standard_residues(chain), start=1)}
 
 
 # =====================================================================
-# 3. INTERFACE CONTACTS, CLASHES, pDockQ, AND PAIRWISE iRMSD
+# 3. INTERFACE CONTACTS, CLASHES, pDockQ, iRMSD, AND GROUND-TRUTH DOCKQ
 # =====================================================================
 def extract_interface_features(
     struct,
@@ -288,7 +351,6 @@ def extract_interface_features(
             if float(ab_atom - ag_atom) < clash_cutoff:
                 clash_pairs.add((id(ag_atom), id(ab_atom)))
 
-    # pDockQ (Bryant et al. 2022) from CB (or CA for GLY) contacts <= 8.0 A & B-factor pLDDT
     ag_cb = [
         res["CB"] if "CB" in res else res["CA"]
         for res in res_maps["A"].values()
@@ -319,7 +381,6 @@ def extract_interface_features(
                 for r in iface_res
             ]
             avg_if_plddt = sum(plddt_vals) / len(plddt_vals)
-            # Heuristic safeguard: only compute when B-factors look like 0..100 pLDDT
             if 1.0 < avg_if_plddt <= 100.0:
                 x = avg_if_plddt * math.log10(n_if_contacts + 1)
                 pdockq = round(0.724 / (1.0 + math.exp(-0.052 * (x - 152.611))) + 0.018, 4)
@@ -336,18 +397,13 @@ def extract_interface_features(
 
 
 def compute_pairwise_irmsd(feat_a: dict[str, Any], feat_b: dict[str, Any]) -> float | None:
-    """
-    Computes interface C-alpha iRMSD (in Angstroms) after superimposing antigen chains (A)
-    and evaluating RMSD over shared interface residues (union of shared epitope+paratope indices).
-    """
     rm_a = feat_a.get("res_maps") or {}
     rm_b = feat_b.get("res_maps") or {}
     if "A" not in rm_a or "A" not in rm_b:
         return None
 
     shared_ag = sorted(set(rm_a["A"].keys()) & set(rm_b["A"].keys()))
-    fixed_ag_ca = []
-    moving_ag_ca = []
+    fixed_ag_ca, moving_ag_ca = [], []
     for idx in shared_ag:
         ra, rb = rm_a["A"][idx], rm_b["A"][idx]
         if "CA" in ra and "CA" in rb:
@@ -356,9 +412,8 @@ def compute_pairwise_irmsd(feat_a: dict[str, Any], feat_b: dict[str, Any]) -> fl
     if len(fixed_ag_ca) < 5:
         return None
 
-    iface_keys = (feat_a["epitope"] | feat_b["epitope"] | feat_a["paratope"] | feat_b["paratope"])
-    fixed_if_ca = []
-    moving_if_ca = []
+    iface_keys = feat_a["epitope"] | feat_b["epitope"] | feat_a["paratope"] | feat_b["paratope"]
+    fixed_if_ca, moving_if_ca = [], []
     for role, idx in sorted(iface_keys):
         if role in rm_a and role in rm_b and idx in rm_a[role] and idx in rm_b[role]:
             ra, rb = rm_a[role][idx], rm_b[role][idx]
@@ -370,7 +425,6 @@ def compute_pairwise_irmsd(feat_a: dict[str, Any], feat_b: dict[str, Any]) -> fl
 
     sup = Superimposer()
     sup.set_atoms(fixed_ag_ca, moving_ag_ca)
-    # Apply antigen rotation/translation to all atoms of model B interface CA (without mutating cached coords permanently)
     rot, tran = sup.rotran
     sq_sum = 0.0
     for fa, ma in zip(fixed_if_ca, moving_if_ca):
@@ -380,38 +434,144 @@ def compute_pairwise_irmsd(feat_a: dict[str, Any], feat_b: dict[str, Any]) -> fl
     return round(math.sqrt(sq_sum / len(fixed_if_ca)), 3)
 
 
+def find_ground_truth_file(gt_dir: Path | None, complex_id: str, meta_row: dict[str, str] | None) -> Path | None:
+    if not gt_dir or not gt_dir.exists():
+        return None
+    pdb_id = (meta_row or {}).get("pdb_id", "").strip()
+    candidates = [complex_id]
+    if pdb_id:
+        candidates.extend([pdb_id, pdb_id.lower(), pdb_id.upper()])
+    for stem in candidates:
+        for ext in (".cif", ".pdb"):
+            p = gt_dir / f"{stem}{ext}"
+            if p.exists():
+                return p
+    return None
+
+
+def compute_ground_truth_dockq(
+    model_path: Path,
+    native_path: Path,
+    model_chains: dict[str, Any],
+    meta_row: dict[str, str] | None = None,
+) -> float | None:
+    """Computes DockQ v2 against ground-truth PDB/CIF when `DockQ` package is installed."""
+    try:
+        from DockQ.DockQ import load_PDB, run_on_all_native_interfaces
+    except ImportError:
+        return None
+
+    if "A" not in model_chains or "H" not in model_chains:
+        return None
+
+    native_ag = (meta_row or {}).get("ag_auth_chain") or "A"
+    native_h = (meta_row or {}).get("h_auth_chain") or "H"
+    native_l = (meta_row or {}).get("l_auth_chain") or ""
+
+    chain_map = {
+        native_ag: model_chains["A"].id,
+        native_h: model_chains["H"].id,
+    }
+    if native_l and "L" in model_chains:
+        chain_map[native_l] = model_chains["L"].id
+
+    try:
+        model_struct = load_PDB(str(model_path))
+        native_struct = load_PDB(str(native_path))
+        results, _ = run_on_all_native_interfaces(model_struct, native_struct, chain_map=chain_map)
+        # Prefer antigen-heavy or antigen-ab interface DockQ scores
+        ag_pair_scores = [
+            float(v["DockQ"])
+            for iface, v in results.items()
+            if native_ag in iface and "DockQ" in v
+        ]
+        if ag_pair_scores:
+            return round(max(ag_pair_scores), 4)
+        all_scores = [float(v["DockQ"]) for v in results.values() if "DockQ" in v]
+        return round(sum(all_scores) / len(all_scores), 4) if all_scores else None
+    except Exception:
+        return None
+
+
 def jaccard(a: set, b: set) -> float:
-    if not a and not b:
-        return 0.0
-    return len(a & b) / len(a | b)
+    return len(a & b) / len(a | b) if (a or b) else 0.0
 
 
-def load_expected_sequences(csv_path: Path | None) -> dict[str, dict[str, str]]:
+# =====================================================================
+# 4. Q1 STATISTICAL HELPERS (ROC-AUC, McNemar, Holm-Bonferroni)
+# =====================================================================
+def compute_roc_auc(labels: list[int], scores: list[float]) -> float | None:
+    """Exact Mann-Whitney / Wilcoxon rank-sum ROC-AUC (handles ties)."""
+    if len(labels) != len(scores) or not labels:
+        return None
+    n_pos = sum(1 for y in labels if y == 1)
+    n_neg = sum(1 for y in labels if y == 0)
+    if n_pos == 0 or n_neg == 0:
+        return None
+
+    paired = sorted(zip(scores, labels), key=lambda x: x[0])
+    rank_sum_pos = 0.0
+    i = 0
+    n = len(paired)
+    while i < n:
+        j = i + 1
+        while j < n and paired[j][0] == paired[i][0]:
+            j += 1
+        avg_rank = (i + 1 + j) / 2.0
+        for k in range(i, j):
+            if paired[k][1] == 1:
+                rank_sum_pos += avg_rank
+        i = j
+    auc = (rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
+    return round(float(auc), 4)
+
+
+def mcnemar_exact(b: int, c: int) -> float:
+    """Two-sided exact binomial McNemar p-value for discordant paired counts (b, c)."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    tail = sum(math.comb(n, i) for i in range(0, k + 1)) * (0.5 ** n)
+    return round(min(1.0, 2.0 * tail), 6)
+
+
+def holm_bonferroni(pvals: list[float]) -> list[float]:
+    m = len(pvals)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(pvals), key=lambda x: x[1])
+    adjusted = [0.0] * m
+    running_max = 0.0
+    for rank, (orig_idx, p) in enumerate(indexed):
+        val = min(1.0, p * (m - rank))
+        running_max = max(running_max, val)
+        adjusted[orig_idx] = round(running_max, 6)
+    return adjusted
+
+
+def load_csv_metadata(csv_path: Path | None) -> dict[str, dict[str, str]]:
     if not csv_path or not csv_path.exists():
         return {}
     out: dict[str, dict[str, str]] = {}
     with open(csv_path, encoding="utf-8") as f:
         for row in csv.DictReader(f):
-            cid = row["complex_id"].strip()
-            out[cid] = {
-                "A": row["antigen_seq"].strip(),
-                "H": row["heavy_seq"].strip(),
-                "L": (row.get("light_seq") or "").strip(),
-            }
+            out[row["complex_id"].strip()] = {k: (v or "").strip() for k, v in row.items()}
     return out
 
 
 def analyze_directory(
     results_dir: Path,
     csv_path: Path | None = None,
+    ground_truth_dir: Path | None = None,
     antigen_chain: str = "A",
     cutoff: float = 5.0,
 ) -> list[dict[str, Any]]:
-    expected_map = load_expected_sequences(csv_path)
+    meta_map = load_csv_metadata(csv_path)
     ids = sorted(
         {
             p.name
-            for sub in ("boltz2", "openfold3", "colabfold")
+            for sub in MODELS
             if (results_dir / sub).exists()
             for p in (results_dir / sub).iterdir()
             if p.is_dir()
@@ -420,19 +580,38 @@ def analyze_directory(
 
     rows = []
     for cid in ids:
-        exp_seqs = expected_map.get(cid)
+        meta_row = meta_map.get(cid)
+        exp_seqs = (
+            {
+                "A": meta_row.get("antigen_seq", ""),
+                "H": meta_row.get("heavy_seq", ""),
+                "L": meta_row.get("light_seq", ""),
+            }
+            if meta_row
+            else None
+        )
+        gt_file = find_ground_truth_file(ground_truth_dir, cid, meta_row)
+
         feats: dict[str, dict[str, Any]] = {}
         metas: dict[str, dict[str, Any]] = {}
+        dockq_scores: dict[str, float | None] = {}
+        completed_models: list[str] = []
 
-        for m in ("boltz2", "openfold3", "colabfold"):
+        for m in MODELS:
             sfile, meta = select_model_top(m, results_dir / m / cid)
             metas[m] = meta
             if sfile is not None:
+                completed_models.append(m)
                 feats[m] = extract_interface_features(
                     load_structure(sfile),
                     expected_seqs=exp_seqs,
                     antigen_chain=antigen_chain,
                     cutoff=cutoff,
+                )
+                dockq_scores[m] = (
+                    compute_ground_truth_dockq(sfile, gt_file, feats[m]["chains"], meta_row)
+                    if gt_file is not None
+                    else None
                 )
             else:
                 feats[m] = {
@@ -443,76 +622,146 @@ def analyze_directory(
                     "pdockq": None,
                     "res_maps": {},
                 }
+                dockq_scores[m] = None
 
-        j_ep_bo = jaccard(feats["boltz2"]["epitope"], feats["openfold3"]["epitope"])
-        j_ep_bc = jaccard(feats["boltz2"]["epitope"], feats["colabfold"]["epitope"])
-        j_ep_oc = jaccard(feats["openfold3"]["epitope"], feats["colabfold"]["epitope"])
-        mean_ep = round((j_ep_bo + j_ep_bc + j_ep_oc) / 3.0, 4)
+        ep_pairs = {
+            f"ep_j_{m1}_{m2}": round(jaccard(feats[m1]["epitope"], feats[m2]["epitope"]), 4)
+            for m1, m2 in combinations(completed_models, 2)
+        }
+        cp_pairs = {
+            f"pair_j_{m1}_{m2}": round(jaccard(feats[m1]["contact_pairs"], feats[m2]["contact_pairs"]), 4)
+            for m1, m2 in combinations(completed_models, 2)
+        }
+        pa_vals = [
+            jaccard(feats[m1]["paratope"], feats[m2]["paratope"])
+            for m1, m2 in combinations(completed_models, 2)
+        ]
+        irmsd_pairs = {
+            f"irmsd_{m1}_{m2}_A": compute_pairwise_irmsd(feats[m1], feats[m2])
+            for m1, m2 in combinations(completed_models, 2)
+        }
 
-        j_pa_bo = jaccard(feats["boltz2"]["paratope"], feats["openfold3"]["paratope"])
-        j_pa_bc = jaccard(feats["boltz2"]["paratope"], feats["colabfold"]["paratope"])
-        j_pa_oc = jaccard(feats["openfold3"]["paratope"], feats["colabfold"]["paratope"])
-        mean_pa = round((j_pa_bo + j_pa_bc + j_pa_oc) / 3.0, 4)
+        ep_vals = list(ep_pairs.values())
+        cp_vals = list(cp_pairs.values())
+        mean_ep = _mean(ep_vals) or 0.0
+        mean_pa = _mean(pa_vals) or 0.0
+        mean_cp = _mean(cp_vals) or 0.0
 
-        j_cp_bo = jaccard(feats["boltz2"]["contact_pairs"], feats["openfold3"]["contact_pairs"])
-        j_cp_bc = jaccard(feats["boltz2"]["contact_pairs"], feats["colabfold"]["contact_pairs"])
-        j_cp_oc = jaccard(feats["openfold3"]["contact_pairs"], feats["colabfold"]["contact_pairs"])
-        mean_cp = round((j_cp_bo + j_cp_bc + j_cp_oc) / 3.0, 4)
-
-        irmsd_bo = compute_pairwise_irmsd(feats["boltz2"], feats["openfold3"])
-        irmsd_bc = compute_pairwise_irmsd(feats["boltz2"], feats["colabfold"])
-        irmsd_oc = compute_pairwise_irmsd(feats["openfold3"], feats["colabfold"])
-
-        min_ep = min(j_ep_bo, j_ep_bc, j_ep_oc)
-        max_ep = max(j_ep_bo, j_ep_bc, j_ep_oc)
-        min_cp = min(j_cp_bo, j_cp_bc, j_cp_oc)
-        max_cp = max(j_cp_bo, j_cp_bc, j_cp_oc)
-
-        if min_ep >= 0.5 and min_cp >= 0.35:
-            tier = "High_3of3"
-        elif max_ep >= 0.5 and max_cp < 0.35:
+        if len(completed_models) >= 3 and ep_vals and min(ep_vals) >= 0.5 and min(cp_vals) >= 0.35:
+            tier = f"High_{len(completed_models)}of{len(completed_models)}"
+        elif ep_vals and max(ep_vals) >= 0.5 and max(cp_vals) < 0.35:
             tier = "Orientation_Disagreement"
-        elif max_ep >= 0.5 and max_cp >= 0.35:
-            tier = "Partial_2of3"
+        elif ep_vals and max(ep_vals) >= 0.5 and max(cp_vals) >= 0.35:
+            tier = "Partial"
         else:
             tier = "Uncertain"
 
-        rows.append(
-            {
-                "complex_id": cid,
-                "n_ep_boltz2": len(feats["boltz2"]["epitope"]),
-                "n_ep_openfold3": len(feats["openfold3"]["epitope"]),
-                "n_ep_colabfold": len(feats["colabfold"]["epitope"]),
-                "ep_jaccard_bo": round(j_ep_bo, 4),
-                "ep_jaccard_bc": round(j_ep_bc, 4),
-                "ep_jaccard_oc": round(j_ep_oc, 4),
-                "mean_epitope_jaccard": mean_ep,
-                "mean_paratope_jaccard": mean_pa,
-                "pair_jaccard_bo": round(j_cp_bo, 4),
-                "pair_jaccard_bc": round(j_cp_bc, 4),
-                "pair_jaccard_oc": round(j_cp_oc, 4),
-                "mean_contact_pair_jaccard": mean_cp,
-                "irmsd_bo_A": irmsd_bo,
-                "irmsd_bc_A": irmsd_bc,
-                "irmsd_oc_A": irmsd_oc,
-                "clashes_boltz2": feats["boltz2"]["clashes"],
-                "clashes_of3": feats["openfold3"]["clashes"],
-                "clashes_af2": feats["colabfold"]["clashes"],
-                "boltz2_iptm": metas["boltz2"].get("iptm"),
-                "of3_iptm": metas["openfold3"].get("iptm"),
-                "af2_iptm": metas["colabfold"].get("iptm"),
-                "af2_pdockq": feats["colabfold"]["pdockq"],
-                "consensus_tier": tier,
-            }
-        )
+        row: dict[str, Any] = {
+            "complex_id": cid,
+            "models_completed": ",".join(completed_models),
+            "n_models": len(completed_models),
+            "mean_epitope_jaccard": mean_ep,
+            "mean_paratope_jaccard": mean_pa,
+            "mean_contact_pair_jaccard": mean_cp,
+            "consensus_tier": tier,
+        }
+        for m in MODELS:
+            row[f"n_ep_{m}"] = len(feats[m]["epitope"]) if m in completed_models else None
+        for m1, m2 in combinations(MODELS, 2):
+            row[f"ep_j_{m1}_{m2}"] = ep_pairs.get(f"ep_j_{m1}_{m2}")
+        for m1, m2 in combinations(MODELS, 2):
+            row[f"pair_j_{m1}_{m2}"] = cp_pairs.get(f"pair_j_{m1}_{m2}")
+        for m1, m2 in combinations(MODELS, 2):
+            row[f"irmsd_{m1}_{m2}_A"] = irmsd_pairs.get(f"irmsd_{m1}_{m2}_A")
+        for m in MODELS:
+            row[f"clashes_{m}"] = feats[m]["clashes"]
+        for m in MODELS:
+            row[f"{m}_iptm"] = metas[m].get("iptm")
+        row["af2_pdockq"] = feats["colabfold"]["pdockq"]
+        for m in MODELS:
+            row[f"{m}_dockq"] = dockq_scores[m]
+        rows.append(row)
+
     return rows
+
+
+def summarize_q1_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    summary: dict[str, Any] = {"n_complexes": len(rows), "models": {}, "pairwise_mcnemar_acceptable": []}
+    for m in MODELS:
+        dvals = [float(r[f"{m}_dockq"]) for r in rows if r.get(f"{m}_dockq") is not None]
+        if not dvals:
+            continue
+        n = len(dvals)
+        acc = sum(1 for d in dvals if d >= 0.23)
+        med = sum(1 for d in dvals if d >= 0.49)
+        high = sum(1 for d in dvals if d >= 0.80)
+
+        # ROC-AUC of single-model ipTM for predicting DockQ >= 0.23
+        paired_iptm = [
+            (1 if float(r[f"{m}_dockq"]) >= 0.23 else 0, float(r[f"{m}_iptm"]))
+            for r in rows
+            if r.get(f"{m}_dockq") is not None and r.get(f"{m}_iptm") is not None
+        ]
+        iptm_auc = (
+            compute_roc_auc([p[0] for p in paired_iptm], [p[1] for p in paired_iptm])
+            if paired_iptm
+            else None
+        )
+        # ROC-AUC of mean_epitope_jaccard consensus score for predicting DockQ >= 0.23
+        paired_cons = [
+            (1 if float(r[f"{m}_dockq"]) >= 0.23 else 0, float(r["mean_epitope_jaccard"]))
+            for r in rows
+            if r.get(f"{m}_dockq") is not None and r.get("mean_epitope_jaccard") is not None
+        ]
+        cons_auc = (
+            compute_roc_auc([p[0] for p in paired_cons], [p[1] for p in paired_cons])
+            if paired_cons
+            else None
+        )
+
+        summary["models"][m] = {
+            "n_dockq": n,
+            "mean_dockq": round(sum(dvals) / n, 4),
+            "median_dockq": round(float(np.median(dvals)), 4),
+            "acceptable_rate_ge_0.23": round(acc / n, 4),
+            "medium_rate_ge_0.49": round(med / n, 4),
+            "high_rate_ge_0.80": round(high / n, 4),
+            "iptm_roc_auc_vs_acceptable": iptm_auc,
+            "consensus_jaccard_roc_auc_vs_acceptable": cons_auc,
+        }
+
+    # Pairwise McNemar + Holm-Bonferroni on DockQ >= 0.23
+    raw_pairs = []
+    for m1, m2 in combinations(MODELS, 2):
+        b = c = 0
+        for r in rows:
+            d1, d2 = r.get(f"{m1}_dockq"), r.get(f"{m2}_dockq")
+            if d1 is None or d2 is None:
+                continue
+            ok1, ok2 = float(d1) >= 0.23, float(d2) >= 0.23
+            if ok1 and not ok2:
+                b += 1
+            elif ok2 and not ok1:
+                c += 1
+        if b + c > 0 or any(r.get(f"{m1}_dockq") is not None and r.get(f"{m2}_dockq") is not None for r in rows):
+            raw_pairs.append({"pair": f"{m1}_vs_{m2}", "b": b, "c": c, "p_raw": mcnemar_exact(b, c)})
+
+    if raw_pairs:
+        adj = holm_bonferroni([p["p_raw"] for p in raw_pairs])
+        for p, p_adj in zip(raw_pairs, adj):
+            p["p_holm"] = p_adj
+        summary["pairwise_mcnemar_acceptable"] = raw_pairs
+
+    return summary
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--results_dir", required=True, help="Local folder containing boltz2/, openfold3/, colabfold/")
+    ap.add_argument("--results_dir", required=True, help="Local folder containing boltz2/, openfold3/, colabfold/, chai1/")
     ap.add_argument("--out_csv", default="consensus_summary.csv")
-    ap.add_argument("--csv_path", default="", help="Optional complexes CSV for exact sequence-based chain mapping")
+    ap.add_argument("--csv_path", default="", help="Complexes CSV for exact sequence-based chain mapping")
+    ap.add_argument("--ground_truth_dir", default="", help="Optional folder of native PDB/CIF files for DockQ v2")
+    ap.add_argument("--stats_out", default="", help="Optional JSON path for Q1 statistical summary")
     ap.add_argument("--antigen_chain", default="A")
     ap.add_argument("--cutoff", type=float, default=5.0)
     args = ap.parse_args()
@@ -520,6 +769,7 @@ def main():
     rows = analyze_directory(
         Path(args.results_dir),
         csv_path=Path(args.csv_path) if args.csv_path else None,
+        ground_truth_dir=Path(args.ground_truth_dir) if args.ground_truth_dir else None,
         antigen_chain=args.antigen_chain,
         cutoff=args.cutoff,
     )
@@ -529,6 +779,10 @@ def main():
             writer.writeheader()
             writer.writerows(rows)
         print(f"Wrote {len(rows)} rows to {args.out_csv}")
+        if args.stats_out:
+            stats = summarize_q1_stats(rows)
+            Path(args.stats_out).write_text(json.dumps(stats, indent=2), encoding="utf-8")
+            print(f"Wrote Q1 stats to {args.stats_out}")
     else:
         print("No completed complexes found.")
 

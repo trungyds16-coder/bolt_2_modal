@@ -1,14 +1,16 @@
 """
-Ab-Ag 3-Model Consensus Pipeline on Modal (v2.0 — Production Hardened)
-Models:
-  - Boltz-2 (MIT) on L40S 48GB
-  - OpenFold3 (Apache 2.0) on A100-80GB
-  - ColabFold / AlphaFold2-Multimer v3 + AMBER/OpenMM relax (MIT / Apache 2.0 + CC BY 4.0) on A100-40GB
+Ab-Ag 4-Model Multi-Month Consensus Pipeline on Modal (v2.1 — Production Hardened)
+Models (100% Commercial-Clean):
+  1. Boltz-2 (MIT) on L40S 48GB
+  2. OpenFold3 (Apache 2.0) on A100-80GB
+  3. ColabFold / AlphaFold2-Multimer v3 + AMBER/OpenMM relax (MIT / Apache 2.0 + CC BY 4.0) on A100-40GB
+  4. Chai-1 (Apache 2.0) on L40S 48GB
 
-Storage split:
+Multi-Month & Storage Split:
   - GitHub: code + complexes CSV (<1 MB)
   - Modal Volume: pre-populated weights + pre-computed CPU MSA cache (read-only on GPU workers)
   - Google Drive / Cloudflare R2 (via rclone): outputs + atomic done.flag checkpoints
+  - Sliced execution via --start-idx + --limit (Month 1 / Month 2 resume across Modal & Colab Pro)
 """
 
 from __future__ import annotations
@@ -59,6 +61,12 @@ colabfold_image = (
         "openmm[cuda12]",
         "pdbfixer",
     )
+)
+
+chai1_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("rclone", "git", "kalign")
+    .pip_install("chai_lab", "huggingface_hub")
 )
 
 
@@ -285,6 +293,18 @@ def build_colabfold_fasta(row: dict) -> str:
     return f">{row['complex_id'].strip()}\n{':'.join(seqs)}\n"
 
 
+def build_chai1_fasta(row: dict) -> str:
+    """Builds Chai-1 FASTA input (`>protein|name=...`); omits light chain cleanly for VHH."""
+    blocks = [
+        f">protein|name=antigen\n{row['antigen_seq'].strip()}",
+        f">protein|name=heavy\n{row['heavy_seq'].strip()}",
+    ]
+    light = (row.get("light_seq") or "").strip()
+    if light:
+        blocks.append(f">protein|name=light\n{light}")
+    return "\n".join(blocks) + "\n"
+
+
 # =====================================================================
 # STAGE 1 (CPU, max_containers=1): One-time weight download / restore
 # =====================================================================
@@ -371,6 +391,28 @@ def setup_colabfold_weights():
     files = list(target.rglob("*"))
     print(f"ColabFold weights committed ({len(files)} entries).")
     return {"model": "colabfold", "entries": len(files)}
+
+
+@app.function(
+    image=chai1_image,
+    volumes={VOL_PATH: vol},
+    timeout=3600,
+    max_containers=1,
+)
+def setup_chai1_weights():
+    vol.reload()
+    target = Path(f"{VOL_PATH}/weights/chai1")
+    target.mkdir(parents=True, exist_ok=True)
+    print("Pre-fetching Chai-1 weights from HuggingFace (chaidiscovery/chai-1) on CPU...")
+    py_cmd = (
+        "from huggingface_hub import snapshot_download; "
+        f"snapshot_download(repo_id='chaidiscovery/chai-1', local_dir='{target}')"
+    )
+    subprocess.run(["python", "-c", py_cmd], check=True)
+    vol.commit()
+    files = list(target.rglob("*"))
+    print(f"Chai-1 weights committed ({len(files)} entries).")
+    return {"model": "chai1", "entries": len(files)}
 
 
 # =====================================================================
@@ -631,6 +673,56 @@ def run_colabfold_one(
 
 
 # =====================================================================
+# STAGE 3D (GPU L40S 48GB): Chai-1 (Apache 2.0, Read-only Volume)
+# =====================================================================
+@app.function(
+    image=chai1_image,
+    gpu="L40S",
+    volumes={VOL_PATH: vol},
+    secrets=[rclone_secret],
+    timeout=1800,
+    max_containers=3,
+)
+def run_chai1_one(complex_id: str, chai_fasta: str):
+    if remote_exists(f"chai1/{complex_id}/done.flag"):
+        print(f"[SKIP Chai-1] {complex_id} already synced.")
+        return {"id": complex_id, "status": "skipped"}
+
+    vol.reload()
+    weights_dir = Path(f"{VOL_PATH}/weights/chai1")
+    weights_dir.mkdir(parents=True, exist_ok=True)
+
+    out_dir = Path(f"/tmp/chai1/{complex_id}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fasta_file = out_dir / f"{complex_id}.fasta"
+    fasta_file.write_text(chai_fasta, encoding="utf-8")
+
+    env = {**os.environ, "CHAI_DOWNLOADS_DIR": str(weights_dir)}
+
+    try:
+        subprocess.run(
+            ["chai-lab", "fold", str(fasta_file), str(out_dir), "--use-msa-server"],
+            env=env,
+            check=True,
+        )
+        valid = sync_to_remote(str(out_dir), f"chai1/{complex_id}")
+        upload_done_flag(
+            f"chai1/{complex_id}",
+            {
+                "complex_id": complex_id,
+                "model": "chai1",
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "n_struct_files": len(valid),
+                "total_bytes": sum(p.stat().st_size for p in valid),
+            },
+        )
+        return {"id": complex_id, "status": "completed", "files": len(valid)}
+    except Exception as exc:
+        print(f"[FAIL Chai-1] {complex_id}: {exc}")
+        return {"id": complex_id, "status": "failed", "error": str(exc)[:400]}
+
+
+# =====================================================================
 # LOCAL ENTRYPOINT (triggered by GitHub Actions or local CLI)
 # =====================================================================
 @app.local_entrypoint()
@@ -638,8 +730,8 @@ def main(
     stage: str = "boltz2",
     model_filter: str = "boltz2",
     msa_mode: str = "cpu_cached",
+    start_idx: int = 0,
     limit: int = 1,
-    offset: int = 0,
     diffusion_samples: int = 5,
     recycling_steps: int = 3,
     csv_path: str = "data/complexes_41.csv",
@@ -653,14 +745,20 @@ def main(
             results.append(setup_openfold3_weights.remote())
         if model_filter in ("colabfold", "all"):
             results.append(setup_colabfold_weights.remote())
+        if model_filter in ("chai1", "all"):
+            results.append(setup_chai1_weights.remote())
         print(json.dumps(results, indent=2))
         return
 
     with open(csv_path, encoding="utf-8") as f:
         all_rows = list(csv.DictReader(f))
-    rows = all_rows[offset : offset + limit]
+    rows = all_rows[start_idx : start_idx + limit]
     if not rows:
-        raise ValueError(f"No rows found in {csv_path} for offset={offset}, limit={limit}")
+        raise ValueError(
+            f"No rows found in {csv_path} for start_idx={start_idx}, limit={limit} (total={len(all_rows)})"
+        )
+
+    print(f"Running stage={stage} on slice [{start_idx}:{start_idx + len(rows)}] / {len(all_rows)}")
 
     if stage == "msa_cpu":
         if model_filter in ("colabfold", "all"):
@@ -670,7 +768,7 @@ def main(
         else:
             print(
                 f"Note: msa_cpu currently caches ColabFold .a3m on CPU; "
-                f"Boltz-2/OpenFold3 reuse server MSAs or custom paths."
+                f"Boltz-2/OpenFold3/Chai-1 reuse server MSAs or custom paths."
             )
         return
 
@@ -689,9 +787,12 @@ def main(
     elif stage == "colabfold":
         jobs = [(r["complex_id"].strip(), build_colabfold_fasta(r), msa_mode) for r in rows]
         results = list(run_colabfold_one.starmap(jobs))
+    elif stage == "chai1":
+        jobs = [(r["complex_id"].strip(), build_chai1_fasta(r)) for r in rows]
+        results = list(run_chai1_one.starmap(jobs))
     else:
         raise ValueError(
-            f"Unknown stage: {stage}. Use setup_weights, msa_cpu, boltz2, openfold3, or colabfold."
+            f"Unknown stage: {stage}. Use setup_weights, msa_cpu, boltz2, openfold3, colabfold, or chai1."
         )
 
     print(json.dumps(results, indent=2))

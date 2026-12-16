@@ -11,6 +11,7 @@ rclone.conf
 # Heavy outputs, MSAs & model weights
 weights/
 outputs/
+ground_truth_cifs/
 msa_cache/
 *.tar
 *.tar.gz

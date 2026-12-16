@@ -1,30 +1,40 @@
-# Ab-Ag 3-Model Consensus Pipeline on Modal (v2.0)
+# Ab-Ag 4-Model Multi-Month Consensus Pipeline (v2.1)
 
-Automated, commercial-clean (`Boltz-2` MIT + `OpenFold3` Apache 2.0 + `ColabFold/AF2-Multimer v3` MIT/CC BY 4.0) 3-model structural consensus pipeline for Viral Antigen–Antibody / Nanobody complexes.
+Commercial-clean, Q1-grade multi-model structural consensus & Ground-Truth DockQ pipeline for Viral Antigen–Antibody / Nanobody complexes:
+- **Boltz-2 (MIT)** — Modal `L40S` (48GB), supports covalent N-glycans (`NAG-NAG-FUC`)
+- **OpenFold3 (Apache 2.0)** — Modal `A100-80GB`
+- **ColabFold / AF2-Multimer v3 + AMBER GPU relax (MIT / Apache 2.0 + CC BY 4.0)** — Modal `A100-40GB` or Colab Pro A100 (`scripts/colab_a100_companion.py`)
+- **Chai-1 (Apache 2.0)** — Modal `L40S` (48GB)
 
-> Read [`AUDIT_REPORT.md`](AUDIT_REPORT.md) for the full 6-criteria technical audit, `$30/mo` Modal cost breakdown, license analysis, and smoke test checklist.
+> See [`AUDIT_REPORT.md`](AUDIT_REPORT.md) for the v1->v2 technical audit and [`AUDIT_PROMPT_v2.1.md`](AUDIT_PROMPT_v2.1.md) for the full Q1 peer-review audit prompt.
 
-## Repository Layout
-- `modal_pipeline.py` — Hardened Modal app (`setup_weights`, `msa_cpu`, `boltz2`, `openfold3`, `colabfold`)
-- `.github/workflows/run_modal.yml` — Manual `workflow_dispatch` runner with concurrency guard
-- `scripts/analyze_consensus.py` — Q1 cross-model analyzer (top-rank selection, `A/B/C -> A/H/L` chain normalization, Epitope/Paratope/Contact-Pair Jaccard, pairwise `iRMSD`, steric clashes, `ipTM`, `pDockQ`)
-- `data/complexes_41.csv` — 41 SARS-CoV-2 RBD Ab/VHH complexes extracted from the Kaggle NIM notebooks (includes N343 glycan flags & VHH nanobody handling)
-- `data/complexes_template.csv` — 1-row template CSV
-- `tests/test_pipeline.py` — Unit tests for schema builders & consensus evaluator
+## Recommended 2-Tier Q1 Study Design
+1. **Tier 1 — Multi-Viral Zero-Leakage Benchmark (`N = 120–150` complexes, `--min_date 2024-01-01`):**
+   Strictly post-cutoff for all 4 models (Boltz-2 `2023-06-01`, OpenFold3/AF2 `2021-09-30`, Chai-1 `2021-01-12`), sequence-deduplicated and stratified by viral family:
+   ```bash
+   python scripts/fetch_sabdab_viral_abag.py \
+     --sabdab_tsv sabdab_summary_all.tsv \
+     --min_date 2024-01-01 \
+     --target_n 150 \
+     --out_csv data/complexes_viral_150.csv
+   ```
+2. **Tier 2 — Mechanistic Escape & N343 Glycan Case Study (`N = 41` SARS-CoV-2 complexes):**
+   Already included in [`data/complexes_41.csv`](data/complexes_41.csv) (S309 + core-fucosylated chitobiose glycan, CB6 epistasis, Panel-30 Omicron BA.1 including VHH nanobody).
 
-## Setup (3 Manual Steps)
-1. **GitHub Repository Secrets** (`Settings -> Secrets and variables -> Actions`):
-   - `MODAL_TOKEN_ID`
-   - `MODAL_TOKEN_SECRET`
-2. **Modal Secret** (Modal Dashboard -> Secrets -> Create secret named **`rclone-config`**):
-   - `RCLONE_CONF_TEXT`: contents of your `rclone.conf` (for `gdrive:` or Cloudflare `r2:`)
-   - `RCLONE_REMOTE`: destination path (e.g., `gdrive:AbAg_Consensus_41`)
-3. **Run the 5-Step Smoke Test (`limit=1`)** from GitHub **Actions -> Run Ab-Ag Consensus on Modal**:
-   1. `stage=setup_weights`, `model_filter=all` (CPU only, `$0` GPU)
-   2. `stage=msa_cpu`, `model_filter=colabfold`, `limit=1` (CPU only, `$0` GPU)
-   3. `stage=boltz2`, `limit=1` (L40S)
-   4. `stage=openfold3`, `limit=1` (A100-80GB) & `stage=colabfold`, `limit=1`, `msa_mode=cpu_cached` (A100-40GB)
-   5. Re-run `stage=boltz2`, `limit=1` (must return `skipped`) and run:
-      ```bash
-      python scripts/analyze_consensus.py --results_dir ./results --csv_path data/complexes_41.csv --out_csv consensus_summary.csv
-      ```
+## Multi-Month Execution ($0 Extra Cost on Modal $30/mo + Colab 200 CU)
+1. **GitHub Secrets** (`MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`) + **Modal Secret** `rclone-config` (`RCLONE_CONF_TEXT`, `RCLONE_REMOTE`).
+2. **CPU Init & MSA Cache (`$0` GPU):**
+   - `stage=setup_weights`, `model_filter=all`
+   - `stage=msa_cpu`, `model_filter=colabfold`, `start_idx=0`, `limit=150`
+3. **Sliced GPU Execution (`--start-idx` + `--limit`):**
+   - Month 1: `boltz2` (`0..150`) + `openfold3` (`0..75`) on Modal; `colabfold` (`0..150`) via `scripts/colab_a100_companion.py` on Colab Pro A100 sharing the same Drive `done.flag`.
+   - Month 2: `openfold3` (`75..150`) + `chai1` (`0..150`) on Modal.
+4. **Q1 Consensus & Ground-Truth Evaluation:**
+   ```bash
+   python scripts/analyze_consensus.py \
+     --results_dir ./results \
+     --csv_path data/complexes_viral_150.csv \
+     --ground_truth_dir ./ground_truth_cifs \
+     --out_csv consensus_summary.csv \
+     --stats_out q1_stats.json
+   ```
