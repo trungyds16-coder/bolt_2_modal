@@ -526,44 +526,6 @@ def _link_home_openfold3(target: Path) -> None:
     max_containers=1,
 )
 def setup_openfold3_weights():
-    vol.reload()
-    target = Path(f"{VOL_PATH}/weights/openfold3")
-    xdg_cache = target / ".cache"
-    target.mkdir(parents=True, exist_ok=True)
-    xdg_cache.mkdir(parents=True, exist_ok=True)
-    _link_home_openfold3(target)
-
-    env = {
-        **os.environ,
-        "OPENFOLD_CACHE": str(target),
-        "OPENFOLD_CACHE_DIR": str(target),
-        "XDG_CACHE_HOME": str(xdg_cache),
-    }
-    print("Running non-interactive setup_openfold on CPU...")
-    res = subprocess.run(
-        ["setup_openfold", "--non-interactive", "--skip-biotite-ccd-update"],
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if res.returncode != 0:
-        print("setup_openfold (--skip-biotite-ccd-update) stderr:", res.stderr.strip()[-400:])
-        res2 = subprocess.run(
-            ["setup_openfold", "--non-interactive"],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        print("setup_openfold stdout:", res2.stdout.strip()[-400:])
-        if res2.returncode != 0:
-            print("setup_openfold stderr:", res2.stderr.strip()[-400:])
-
     import importlib.metadata as ilm
 
     of3_ver = ilm.version("openfold3")
@@ -572,6 +534,44 @@ def setup_openfold3_weights():
             f"OpenFold3 version {of3_ver} uses OpenBind-0 (cutoff 2025-06-30) which leaks >=2024-01-01! "
             "Pin openfold3<0.5.0 for 2021-09-30 cutoff."
         )
+
+    vol.reload()
+    target = Path(f"{VOL_PATH}/weights/openfold3")
+    xdg_cache = target / ".cache"
+    target.mkdir(parents=True, exist_ok=True)
+    xdg_cache.mkdir(parents=True, exist_ok=True)
+    _link_home_openfold3(target)
+
+    existing_pts = [p for p in target.rglob("*.pt") if p.is_file() and p.stat().st_size >= 50_000_000]
+    if existing_pts:
+        files = list(target.rglob("*"))
+        print(
+            f"[SKIP] OpenFold3 {of3_ver} weights already committed on Volume "
+            f"({len(files)} entries, {len(existing_pts)} .pt).",
+            flush=True,
+        )
+        return {"model": "openfold3", "version": of3_ver, "entries": len(files), "skipped": True}
+
+    env = {
+        **os.environ,
+        "OPENFOLD_CACHE": str(target),
+        "OPENFOLD_CACHE_DIR": str(target),
+        "XDG_CACHE_HOME": str(xdg_cache),
+    }
+    print("Running non-interactive setup_openfold on CPU...", flush=True)
+    res = subprocess.run(
+        ["setup_openfold", "--non-interactive"],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if res.stdout.strip():
+        print("setup_openfold stdout:", res.stdout.strip()[-400:], flush=True)
+    if res.returncode != 0 and res.stderr.strip():
+        print("setup_openfold stderr:", res.stderr.strip()[-400:], flush=True)
 
     pt_files = list(target.rglob("*.pt"))
     if not pt_files:
@@ -710,7 +710,7 @@ def _fetch_single_msa_from_colabfold(seq: str, max_retries: int = 5) -> str:
     image=base_cpu_image,
     volumes={VOL_PATH: vol},
     secrets=[rclone_secret],
-    timeout=3600,
+    timeout=14400,
     max_containers=1,
 )
 def fetch_and_prep_msa_cpu(
@@ -718,7 +718,7 @@ def fetch_and_prep_msa_cpu(
     sync_to_drive: bool = True,
     legacy_nim_dir: str = "02_predictions_v54_nim",
     legacy_root_folder_id: str = "1_IaH_lIJRPF2tfBz_8Z6fmfQKJRJD7Hb",
-    max_consecutive_errors: int = 5,
+    max_consecutive_errors: int = 8,
 ):
     """
     Unified Single-MSA SSoT (`msa_cache/chains/{sha}.a3m`) shared across ALL 4 models:
@@ -726,8 +726,9 @@ def fetch_and_prep_msa_cpu(
       2. Auto-imports & converts legacy NVIDIA NIM `_msa_cache/*.json` (Part A/B/C) +
          `msa_cache/nim/*.json` so previously fetched chains are NEVER re-queried
       3. Queries `api.colabfold.com` ONLY for genuinely missing chains, committing Volume and
-         syncing `--ignore-existing` to Drive every 10 newly fetched chains.
+         syncing `--ignore-existing` to Drive every 10 newly fetched chains (4h timeout).
     """
+    t0 = time.time()
     vol.reload()
     chains_dir = Path(f"{VOL_PATH}/msa/chains")
     chains_dir.mkdir(parents=True, exist_ok=True)
@@ -754,6 +755,14 @@ def fetch_and_prep_msa_cpu(
             )
         finally:
             _cleanup_rclone_conf(conf_path)
+
+    ready_after_pull1 = sum(
+        1 for h in unique_seqs if (chains_dir / f"{h}.a3m").exists() and (chains_dir / f"{h}.a3m").stat().st_size > 10
+    )
+    print(
+        f"[MSA Pull #1] Unique chains={len(unique_seqs)} | Already cached on Volume/Drive={ready_after_pull1}",
+        flush=True,
+    )
 
     # Checkpoint Pull #2: Reuse existing NVIDIA NIM _msa_cache/*.json (Part A/B/C)
     reused_from_nim = 0
@@ -811,7 +820,7 @@ def fetch_and_prep_msa_cpu(
                     reused_from_nim += 1
                     missing_hashes.discard(h)
                 except Exception as exc:
-                    print(f"[WARN] Skipped NIM MSA {jp.name}: {exc}")
+                    print(f"[WARN] Skipped NIM MSA {jp.name}: {exc}", flush=True)
 
             if reused_from_nim > 0:
                 vol.commit()
@@ -827,7 +836,13 @@ def fetch_and_prep_msa_cpu(
             _cleanup_rclone_conf(conf_path)
             shutil.rmtree(nim_import_dir, ignore_errors=True)
 
+    print(
+        f"[MSA Pull #2] Reused from NVIDIA NIM _msa_cache={reused_from_nim} | Remaining to fetch={len(missing_hashes)}",
+        flush=True,
+    )
+
     # Fetch ONLY genuinely missing chains from api.colabfold.com with incremental checkpoints
+    to_fetch_total = len(missing_hashes)
     fetched = 0
     cached = 0
     consecutive_errors = 0
@@ -842,12 +857,18 @@ def fetch_and_prep_msa_cpu(
             a3m_path.write_text(a3m_text, encoding="utf-8")
             fetched += 1
             consecutive_errors = 0
-            time.sleep(2.0)  # Polite rate pacing for api.colabfold.com
+            if fetched % 5 == 0 or fetched == to_fetch_total:
+                elapsed_min = (time.time() - t0) / 60.0
+                print(
+                    f"[MSA Progress] fetched={fetched}/{to_fetch_total} | cached={cached} | elapsed={elapsed_min:.1f}m",
+                    flush=True,
+                )
+            time.sleep(2.5)  # Polite rate pacing for api.colabfold.com
         except Exception as exc:
             consecutive_errors += 1
             failed.append({"hash": h, "error": str(exc)[:300]})
             if consecutive_errors >= max_consecutive_errors:
-                print(f"[Circuit Breaker] Stopping MSA fetch after {consecutive_errors} consecutive errors.")
+                print(f"[Circuit Breaker] Stopping MSA fetch after {consecutive_errors} consecutive errors.", flush=True)
                 break
             continue
 
@@ -875,6 +896,10 @@ def fetch_and_prep_msa_cpu(
                     )
                 finally:
                     _cleanup_rclone_conf(conf_path)
+            print(
+                f"[Checkpoint] Committed Volume + synced msa_cache/chains/ to Drive ({fetched}/{to_fetch_total} fetched).",
+                flush=True,
+            )
 
     # Final Checkpoint BEFORE raising on `failed` so zero fetched work is ever lost
     vol.commit()
@@ -1041,6 +1066,23 @@ def run_openfold3_one(
         shutil.rmtree(out_dir, ignore_errors=True)
 
 
+def load_rows_from_csv_spec(csv_path: str) -> list[dict]:
+    """Loads one CSV, comma-separated CSVs, or 'ALL' (Tier 2 41 + Tier 1 130 = 171 complexes)."""
+    spec = csv_path.strip()
+    if spec.upper() == "ALL":
+        paths = ["data/complexes_41.csv", "data/complexes_viral_150.csv"]
+    elif "," in spec:
+        paths = [p.strip() for p in spec.split(",") if p.strip()]
+    else:
+        paths = [spec]
+
+    rows: list[dict] = []
+    for p in paths:
+        with open(p, encoding="utf-8") as f:
+            rows.extend(csv.DictReader(f))
+    return rows
+
+
 # =====================================================================
 # LOCAL ENTRYPOINT (triggered by GitHub Actions or local CLI)
 # =====================================================================
@@ -1049,7 +1091,7 @@ def main(
     stage: str = "prep_cpu",
     msa_mode: str = "cpu_cached",
     start_idx: int = 0,
-    limit: int = 20,
+    limit: int = 200,
     diffusion_samples: int = 5,
     csv_path: str = "data/complexes_41.csv",
 ):
@@ -1059,15 +1101,14 @@ def main(
             print(json.dumps({"weights": weight_res}, indent=2))
             return
 
-    with open(csv_path, encoding="utf-8") as f:
-        all_rows = list(csv.DictReader(f))
+    all_rows = load_rows_from_csv_spec(csv_path)
     rows = all_rows[start_idx : start_idx + limit]
     if not rows:
         raise ValueError(
             f"No rows found in {csv_path} for start_idx={start_idx}, limit={limit} (total={len(all_rows)})"
         )
 
-    print(f"Running stage={stage} on slice [{start_idx}:{start_idx + len(rows)}] / {len(all_rows)}")
+    print(f"Running stage={stage} csv={csv_path} on slice [{start_idx}:{start_idx + len(rows)}] / {len(all_rows)}", flush=True)
 
     if stage in ("prep_cpu", "msa_cpu"):
         msa_summary = fetch_and_prep_msa_cpu.remote(rows, sync_to_drive=True)

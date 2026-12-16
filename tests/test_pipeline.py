@@ -583,3 +583,10 @@ def test_unified_single_msa_ssot_roundtrip_and_guards(tmp_path: Path):
     assert lg.verify_local_ready("chai1", w_chai, m_root, [SAMPLE_VHH], msa_mode="cpu_cached")["weights_ok"] is True
 
 
+def test_load_rows_from_csv_spec_all_tiers(monkeypatch):
+    monkeypatch.chdir(ROOT)
+    rows_all = mp.load_rows_from_csv_spec("ALL")
+    assert len(rows_all) == 41 + 130
+    assert len(mp.load_rows_from_csv_spec("data/complexes_41.csv")) == 41
+
+

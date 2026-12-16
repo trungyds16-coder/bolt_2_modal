@@ -26,17 +26,22 @@ on:
         required: true
         default: "0"
       limit:
-        description: "Complexes in this dispatch (1 for smoke test, 20-25 for OpenFold3, 150 for prep_cpu)"
+        description: "Complexes in this dispatch (200 for ALL msa_cpu overnight; 20-25 for OpenFold3 GPU)"
         required: true
-        default: "20"
+        default: "200"
       diffusion_samples:
         description: "Diffusion samples for OpenFold3"
         required: true
         default: "5"
       csv_path:
-        description: "Path to complexes CSV in repo"
+        description: "CSV selector (use ALL for 1-shot overnight msa_cpu across both tiers = 171 complexes)"
         required: true
+        type: choice
         default: "data/complexes_41.csv"
+        options:
+          - ALL
+          - data/complexes_41.csv
+          - data/complexes_viral_150.csv
 
 concurrency:
   group: modal-${{ inputs.stage }}
