@@ -1,0 +1,23 @@
+name: Python 3.11 CI Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  pytest-py311:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: pip install pytest pyyaml numpy biopython requests
+      - name: Compile check & pytest
+        run: |
+          python -m py_compile modal_pipeline.py scripts/fetch_sabdab_viral_abag.py scripts/colab_a100_companion.py scripts/analyze_consensus.py scripts/run_boltz2_nim_csv.py scripts/lightning_gpu_companion.py tests/test_pipeline.py
+          pytest -v

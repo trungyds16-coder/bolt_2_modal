@@ -57,7 +57,7 @@ base_cpu_image = (
 # (openfold3 >= 0.5.0 switches default weights to OpenBind-0 with cutoff 2025-06-30).
 openfold3_image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("rclone", "git", "wget", "kalign", "build-essential")
+    .apt_install("rclone", "curl", "git", "wget", "kalign", "build-essential")
     .pip_install("openfold3[cuequivariance]>=0.4.0,<0.5.0")
 )
 
@@ -469,6 +469,16 @@ def check_openfold3_assets_on_disk(weights_dir: Path, chains_dir: Path, rows: li
 # =====================================================================
 # STAGE 1A (CPU, max_containers=1): OpenFold3 Weight Download
 # =====================================================================
+def _link_home_openfold3(target: Path) -> None:
+    """Symlinks ~/.openfold3 -> /vol/weights/openfold3 so OpenFold3 never writes checkpoints to ephemeral /root."""
+    home_of3 = Path.home() / ".openfold3"
+    if home_of3.is_symlink():
+        home_of3.unlink()
+    elif home_of3.exists():
+        shutil.rmtree(home_of3, ignore_errors=True)
+    os.symlink(str(target), str(home_of3))
+
+
 @app.function(
     image=openfold3_image,
     volumes={VOL_PATH: vol},
@@ -481,6 +491,8 @@ def setup_openfold3_weights():
     xdg_cache = target / ".cache"
     target.mkdir(parents=True, exist_ok=True)
     xdg_cache.mkdir(parents=True, exist_ok=True)
+    _link_home_openfold3(target)
+
     env = {
         **os.environ,
         "OPENFOLD_CACHE": str(target),
@@ -488,7 +500,29 @@ def setup_openfold3_weights():
         "XDG_CACHE_HOME": str(xdg_cache),
     }
     print("Running non-interactive setup_openfold on CPU...")
-    subprocess.run(["setup_openfold", "--non-interactive"], env=env, check=True)
+    res = subprocess.run(
+        ["setup_openfold", "--non-interactive", "--skip-biotite-ccd-update"],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if res.returncode != 0:
+        print("setup_openfold (--skip-biotite-ccd-update) stderr:", res.stderr.strip()[-400:])
+        res2 = subprocess.run(
+            ["setup_openfold", "--non-interactive"],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        print("setup_openfold stdout:", res2.stdout.strip()[-400:])
+        if res2.returncode != 0:
+            print("setup_openfold stderr:", res2.stderr.strip()[-400:])
 
     import importlib.metadata as ilm
 
@@ -498,9 +532,55 @@ def setup_openfold3_weights():
             f"OpenFold3 version {of3_ver} uses OpenBind-0 (cutoff 2025-06-30) which leaks >=2024-01-01! "
             "Pin openfold3<0.5.0 for 2021-09-30 cutoff."
         )
+
     pt_files = list(target.rglob("*.pt"))
     if not pt_files:
-        raise RuntimeError(f"OpenFold3 setup produced no .pt checkpoint files under {target}")
+        # Fallback 1: invoke OpenFold3's built-in parameter downloader if present
+        dl_py = (
+            "import inspect\n"
+            "try:\n"
+            "    from openfold3.entry_points import parameters as pmod\n"
+            "    for fn_name in dir(pmod):\n"
+            "        if 'download' in fn_name.lower():\n"
+            "            fn = getattr(pmod, fn_name)\n"
+            "            if callable(fn):\n"
+            "                print('Calling', fn_name)\n"
+            "                fn()\n"
+            "                break\n"
+            "except Exception as e:\n"
+            "    print('param helper note:', e)\n"
+        )
+        subprocess.run(["python", "-c", dl_py], env=env, check=False)
+        pt_files = list(target.rglob("*.pt"))
+
+    if not pt_files:
+        # Fallback 2: direct download of OpenFold3 preview-2 checkpoint (2021-09-30 cutoff) from AWS Open Data S3
+        ckpt_dst = target / "of3-p2-155k.pt"
+        s3_urls = (
+            "https://openfold3-data.s3.amazonaws.com/openfold3-parameters/of3-p2-155k.pt",
+            "https://openfold3-data.s3.us-east-1.amazonaws.com/openfold3-parameters/of3-p2-155k.pt",
+            "https://openfold.s3.amazonaws.com/openfold3-parameters/of3-p2-155k.pt",
+        )
+        for url in s3_urls:
+            print(f"Downloading OpenFold3 preview-2 weights from {url}...")
+            dl_res = subprocess.run(
+                ["curl", "-fSL", "--retry", "3", "-o", str(ckpt_dst), url],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if dl_res.returncode == 0 and ckpt_dst.exists() and ckpt_dst.stat().st_size > 50_000_000:
+                break
+            if ckpt_dst.exists():
+                ckpt_dst.unlink()
+        pt_files = list(target.rglob("*.pt"))
+
+    if not pt_files:
+        entries = [str(p.relative_to(target)) for p in target.rglob("*")]
+        raise RuntimeError(f"OpenFold3 setup produced no .pt checkpoint files under {target}. Entries={entries[:20]}")
+
     manifest = {
         "model": "openfold3",
         "version": of3_ver,
@@ -514,7 +594,7 @@ def setup_openfold3_weights():
     (target / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     vol.commit()
     files = list(target.rglob("*"))
-    print(f"OpenFold3 {of3_ver} weights committed ({len(files)} entries).")
+    print(f"OpenFold3 {of3_ver} weights committed ({len(files)} entries, {len(pt_files)} .pt).")
     return {"model": "openfold3", "version": of3_ver, "entries": len(files)}
 
 
@@ -713,17 +793,44 @@ def build_chai1_pqt_cpu(seq_hashes: list[str], sync_to_drive: bool = True):
         if not src_a3m.exists():
             raise RuntimeError(f"Missing chain A3M {src_a3m} for Chai-1 conversion")
         tmp_in = Path(f"/tmp/chai_a3m_{h}")
+        tmp_out = Path(f"/tmp/chai_pqt_{h}")
+        shutil.rmtree(tmp_in, ignore_errors=True)
+        shutil.rmtree(tmp_out, ignore_errors=True)
         tmp_in.mkdir(parents=True, exist_ok=True)
+        tmp_out.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.copy2(src_a3m, tmp_in / f"{h}.a3m")
-            subprocess.run(
-                ["chai-lab", "a3m-to-pqt", str(tmp_in), "--output-directory", str(chai_msa_dir)],
-                check=True,
+            # Standard database filename recognized by chai-lab a3m-to-pqt
+            shutil.copy2(src_a3m, tmp_in / "uniref90_hits.a3m")
+            res_pqt = subprocess.run(
+                ["chai-lab", "a3m-to-pqt", str(tmp_in), "--output-directory", str(tmp_out)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
             )
+            if res_pqt.returncode != 0:
+                res_pqt = subprocess.run(
+                    ["chai-lab", "a3m-to-pqt", str(tmp_in)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+            pqt_hits = list(tmp_out.glob("*.aligned.pqt")) + list(tmp_in.glob("*.aligned.pqt"))
+            if not pqt_hits:
+                raise RuntimeError(
+                    f"chai-lab a3m-to-pqt produced no .aligned.pqt for {h}: "
+                    f"exit={res_pqt.returncode} stderr={res_pqt.stderr.strip()[-300:]}"
+                )
+            for pqt in pqt_hits:
+                shutil.copy2(pqt, chai_msa_dir / pqt.name)
             marker.write_text("ok", encoding="utf-8")
             converted += 1
         finally:
             shutil.rmtree(tmp_in, ignore_errors=True)
+            shutil.rmtree(tmp_out, ignore_errors=True)
 
     vol.commit()
 
@@ -797,8 +904,10 @@ def run_openfold3_one(
 
     vol.reload()
     cache_dir = Path(f"{VOL_PATH}/weights/openfold3")
-    if not cache_dir.exists() or not any(cache_dir.rglob("*.pt")):
+    pt_files = sorted(cache_dir.rglob("*.pt")) if cache_dir.exists() else []
+    if not pt_files:
         raise RuntimeError("OpenFold3 weights missing in /vol/weights/openfold3. Run stage=prep_cpu first.")
+    _link_home_openfold3(cache_dir)
 
     main_msas: dict[str, list[str]] = {}
     if msa_mode == "cpu_cached":
@@ -830,6 +939,7 @@ def run_openfold3_one(
         "run_openfold", "predict",
         "--query_json", str(qfile),
         "--output_dir", str(out_dir),
+        "--inference_ckpt_path", str(pt_files[0]),
         "--num_diffusion_samples", str(diffusion_samples),
         "--use_msa_server", "false" if msa_mode == "cpu_cached" else "true",
         "--use_templates", "false",
