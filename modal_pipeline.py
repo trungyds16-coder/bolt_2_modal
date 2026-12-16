@@ -65,6 +65,14 @@ openfold3_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("rclone", "curl", "git", "wget", "kalign", "build-essential")
     .pip_install("openfold3[cuequivariance]>=0.4.0,<0.5.0")
+    .run_commands(
+        "python -c 'import pathlib, re, openfold3; "
+        "p = next(pathlib.Path(openfold3.__file__).parent.rglob(\"model_config.py\")); "
+        "t = p.read_text(); "
+        "t = re.sub(r\"(use_deepspeed_evo_attention.{0,3}:\\s*)True\", r\"\\g<1>False\", t); "
+        "t = re.sub(r\"(use_cueq_triangle_kernels.{0,3}:\\s*)False\", r\"\\g<1>True\", t); "
+        "p.write_text(t); print(\"Patched\", p)'"
+    )
 )
 
 
@@ -1008,22 +1016,26 @@ def run_openfold3_one(
         raise RuntimeError("OpenFold3 weights missing in /vol/weights/openfold3. Run stage=prep_cpu first.")
     _link_home_openfold3(cache_dir)
 
+    out_dir = Path(f"/tmp/openfold3/{complex_id}")
+    shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
     main_msas: dict[str, list[str]] = {}
     if msa_mode == "cpu_cached":
         for cid, col in (("A", "antigen_seq"), ("H", "heavy_seq"), ("L", "light_seq")):
             seq = (row.get(col) or "").strip()
             if not seq:
                 continue
-            p = Path(f"{VOL_PATH}/msa/chains/{seq_hash(seq)}.a3m")
-            if not p.exists():
-                raise RuntimeError(f"Cached OpenFold3 MSA missing: {p}. Run stage=prep_cpu first.")
-            main_msas[cid] = [str(p)]
+            src_a3m = Path(f"{VOL_PATH}/msa/chains/{seq_hash(seq)}.a3m")
+            if not src_a3m.exists():
+                raise RuntimeError(f"Cached OpenFold3 MSA missing: {src_a3m}. Run stage=prep_cpu first.")
+            chain_msa_dir = out_dir / "msas" / cid
+            chain_msa_dir.mkdir(parents=True, exist_ok=True)
+            dst_a3m = chain_msa_dir / "colabfold_main.a3m"
+            os.symlink(src_a3m, dst_a3m)
+            main_msas[cid] = [str(dst_a3m)]
 
     query_json = build_openfold3_json(row, main_msas=main_msas if msa_mode == "cpu_cached" else None)
-
-    out_dir = Path(f"/tmp/openfold3/{complex_id}")
-    shutil.rmtree(out_dir, ignore_errors=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
     qfile = out_dir / f"{complex_id}.json"
     qfile.write_text(query_json, encoding="utf-8")
 
@@ -1045,7 +1057,10 @@ def run_openfold3_one(
     ]
 
     try:
-        subprocess.run(cmd, env=env, check=True, timeout=1100)
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1100)
+        if res.returncode != 0:
+            tail = (res.stderr or res.stdout or "").strip()[-1500:]
+            raise RuntimeError(f"run_openfold exit {res.returncode}: {tail}")
         valid = sync_to_remote(str(out_dir), f"openfold3/{complex_id}", model_name="openfold3")
         upload_done_flag(
             f"openfold3/{complex_id}",
