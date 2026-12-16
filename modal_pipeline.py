@@ -314,7 +314,7 @@ def assemble_colabfold_multimer_a3m(chain_seqs: list[str], chain_a3ms: list[str]
     tags = [str(101 + i) for i in range(len(chain_seqs))]
     lines = [
         header_line,
-        f">{'\t'.join(tags)}",
+        ">" + "\t".join(tags),
         "".join(s.strip() for s in chain_seqs),
     ]
 
@@ -782,7 +782,7 @@ def verify_openfold3_ready_cpu(rows: list[dict]) -> dict:
     gpu="A100-80GB",
     volumes={VOL_PATH: vol},
     secrets=[rclone_secret],
-    timeout=2400,
+    timeout=1200,
     max_containers=2,
 )
 def run_openfold3_one(
@@ -836,7 +836,7 @@ def run_openfold3_one(
     ]
 
     try:
-        subprocess.run(cmd, env=env, check=True)
+        subprocess.run(cmd, env=env, check=True, timeout=1100)
         valid = sync_to_remote(str(out_dir), f"openfold3/{complex_id}", model_name="openfold3")
         upload_done_flag(
             f"openfold3/{complex_id}",

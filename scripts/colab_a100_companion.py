@@ -26,6 +26,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 ALL_MODELS = ("boltz2", "openfold3", "chai1", "colabfold")
 
@@ -276,8 +277,15 @@ def run_fold_mode(args) -> None:
 
     drive_out.mkdir(parents=True, exist_ok=True)
     has_weights_cache = weights_dir.exists() and any(weights_dir.iterdir())
+    t_start = time.time()
+    max_sec = args.max_runtime_minutes * 60 if args.max_runtime_minutes > 0 else 0
+    consecutive_failures = 0
 
     for idx, r in enumerate(rows, start=args.start_idx):
+        if max_sec and (time.time() - t_start) > max_sec:
+            print(f"[Soft Stop] Reached --max_runtime_minutes={args.max_runtime_minutes}; stopping cleanly (<3h).")
+            break
+
         cid = r["complex_id"].strip()
         drive_cdir = drive_out / cid
         if (drive_cdir / "done.flag").exists():
@@ -317,16 +325,22 @@ def run_fold_mode(args) -> None:
             cmd.extend(["--amber", "--use-gpu-relax", "--num-relax", str(args.num_relax)])
 
         try:
-            subprocess.run(cmd, check=True)
+            subprocess.run(cmd, check=True, timeout=args.per_complex_timeout)
             valid = validate_struct_outputs(
                 local_dir,
                 require_relaxed=args.amber,
                 require_scores=True,
             )
             copy_results_atomic(local_dir, drive_cdir, cid, valid)
+            consecutive_failures = 0
             print(f"[{idx}] DONE {cid} ({len(valid)} files)")
         except Exception as exc:
-            print(f"[{idx}] FAIL {cid}: {exc}")
+            consecutive_failures += 1
+            print(f"[{idx}] FAIL {cid} ({consecutive_failures}/{args.max_consecutive_failures}): {exc}")
+            if consecutive_failures >= args.max_consecutive_failures:
+                raise SystemExit(
+                    f"[CIRCUIT BREAKER] Aborting Colab A100 run after {consecutive_failures} consecutive failures."
+                ) from exc
         finally:
             shutil.rmtree(local_dir, ignore_errors=True)
 
@@ -381,6 +395,9 @@ def main():
     ap.add_argument("--num_recycle", type=int, default=3)
     ap.add_argument("--num_relax", type=int, default=1)
     ap.add_argument("--amber", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--per_complex_timeout", type=int, default=1200, help="Hard timeout (sec) per complex on A100")
+    ap.add_argument("--max_consecutive_failures", type=int, default=3, help="Circuit breaker after N consecutive failures")
+    ap.add_argument("--max_runtime_minutes", type=int, default=165, help="Soft stop to keep session under 3h")
     ap.add_argument("--skip_gpu_check", action="store_true", help="For local dry-run testing only")
     args = ap.parse_args()
 

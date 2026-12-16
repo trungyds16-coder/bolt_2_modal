@@ -347,7 +347,15 @@ def run_fold_mode(args, conf_path: str, remote_root: str, weights_dir: Path, msa
     ready_info = verify_local_ready(args.model, weights_dir, msa_root, rows, msa_mode=args.msa_mode)
     print(f"[Lightning Pure-GPU Gate OK] {ready_info}")
 
+    t_start = time.time()
+    max_sec = args.max_runtime_minutes * 60 if args.max_runtime_minutes > 0 else 0
+    consecutive_failures = 0
+
     for idx, r in enumerate(rows, start=args.start_idx):
+        if max_sec and (time.time() - t_start) > max_sec:
+            print(f"[Soft Stop] Reached --max_runtime_minutes={args.max_runtime_minutes}; stopping cleanly.")
+            break
+
         cid = r["complex_id"].strip()
         if remote_exists(conf_path, remote_root, f"{args.model}/{cid}/done.flag"):
             print(f"[{idx}] SKIP {cid} (done.flag exists)")
@@ -385,7 +393,7 @@ def run_fold_mode(args, conf_path: str, remote_root: str, weights_dir: Path, msa
                 cmd = build_chai1_cmd(ffile, out_dir, msa_dir=msa_dir, msa_mode=args.msa_mode)
 
             print(f"[{idx}] Running pure-GPU {args.model} on Lightning AI for {cid}...")
-            subprocess.run(cmd, env=env, check=True)
+            subprocess.run(cmd, env=env, check=True, timeout=args.per_complex_timeout)
             valid = validate_outputs(out_dir, args.model)
             sync_and_flag(
                 conf_path,
@@ -402,9 +410,15 @@ def run_fold_mode(args, conf_path: str, remote_root: str, weights_dir: Path, msa
                     "total_bytes": sum(p.stat().st_size for p in valid),
                 },
             )
+            consecutive_failures = 0
             print(f"[{idx}] DONE {cid} ({len(valid)} structs)")
         except Exception as exc:
-            print(f"[{idx}] FAIL {cid}: {exc}")
+            consecutive_failures += 1
+            print(f"[{idx}] FAIL {cid} ({consecutive_failures}/{args.max_consecutive_failures}): {exc}")
+            if consecutive_failures >= args.max_consecutive_failures:
+                raise SystemExit(
+                    f"[CIRCUIT BREAKER] Aborting Lightning GPU run after {consecutive_failures} consecutive failures."
+                ) from exc
         finally:
             shutil.rmtree(in_dir, ignore_errors=True)
             shutil.rmtree(out_dir, ignore_errors=True)
@@ -423,6 +437,9 @@ def main():
     ap.add_argument("--msa_cache_dir", default="./msa_cache")
     ap.add_argument("--rclone_conf", default="")
     ap.add_argument("--rclone_remote", default="")
+    ap.add_argument("--per_complex_timeout", type=int, default=900, help="Hard timeout (sec) per complex on GPU")
+    ap.add_argument("--max_consecutive_failures", type=int, default=3, help="Circuit breaker after N consecutive failures")
+    ap.add_argument("--max_runtime_minutes", type=int, default=165, help="Soft stop before burning studio budget")
     ap.add_argument("--skip_gpu_check", action="store_true")
     args = ap.parse_args()
 
