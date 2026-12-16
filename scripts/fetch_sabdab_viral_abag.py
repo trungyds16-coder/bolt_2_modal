@@ -94,7 +94,7 @@ def classify_virus_family(ag_name: str, ag_species: str) -> str | None:
 
 def normalize_method(raw_method: str) -> str:
     m = (raw_method or "").upper()
-    if "X-RAY" in m or "DIFFRACTION" in m:
+    if "X-RAY" in m or "XRAY" in m or "DIFFRACTION" in m:
         return "X-RAY"
     if "EM" in m or "CRYO" in m or "MICROSCOPY" in m:
         return "EM"
