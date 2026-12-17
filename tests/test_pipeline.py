@@ -643,3 +643,18 @@ def test_modal_boltz2_preflight_and_cmd_builder(tmp_path: Path):
 
     cmd_online = mp.build_boltz2_predict_cmd("/tmp/in.yaml", "/tmp/out", "/vol/weights/boltz2", 5, "inline_server", 42)
     assert "--use_msa_server" in cmd_online
+
+
+def test_modal_boltz2_chunking_and_prediction_dir(tmp_path):
+    mp = _load_modal_pipeline_with_stubs()
+    rows = [{"complex_id": f"C{i:02d}"} for i in range(25)]
+    chunks = mp.chunk_rows_for_boltz2(rows, chunk_size=10)
+    assert [len(c) for c in chunks] == [10, 10, 5]
+
+    out_dir = tmp_path / "out"
+    pred_dir = out_dir / "boltz_results_b2_s0_c0" / "predictions" / "C01"
+    pred_dir.mkdir(parents=True)
+    (out_dir / "boltz_results_b2_s0_c0" / "processed").mkdir(parents=True)
+    found = mp.find_boltz2_prediction_dir(out_dir, "C01")
+    assert found == pred_dir
+    assert mp.find_boltz2_prediction_dir(out_dir, "MISSING") is None

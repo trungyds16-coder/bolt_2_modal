@@ -585,6 +585,24 @@ def build_boltz2_predict_cmd(
     return cmd
 
 
+def chunk_rows_for_boltz2(rows: list[dict], chunk_size: int = 10) -> list[list[dict]]:
+    """Splits complex rows into mini-batches so Boltz-2 loads its 2.3GB checkpoint once per chunk."""
+    size = max(1, int(chunk_size))
+    return [rows[i : i + size] for i in range(0, len(rows), size)]
+
+
+def find_boltz2_prediction_dir(out_dir: str | Path, complex_id: str) -> Path | None:
+    """Locates the clean predictions/<complex_id> folder (excluding processed/ and lightning_logs/)."""
+    root = Path(out_dir)
+    for candidate in sorted(root.glob(f"boltz_results_*/predictions/{complex_id}")):
+        if candidate.is_dir():
+            return candidate
+    direct = root / "predictions" / complex_id
+    if direct.is_dir():
+        return direct
+    return None
+
+
 # =====================================================================
 # STAGE 1A (CPU, max_containers=1): OpenFold3 Weight Download
 # =====================================================================
@@ -1369,7 +1387,8 @@ def run_boltz2_one(
             tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-1500:]
             print(f"[FAIL Boltz-2] {complex_id} (exit {res.returncode}):\n{tail}", flush=True)
             raise RuntimeError(f"boltz predict exit {res.returncode}: {tail[-400:]}")
-        valid = sync_to_remote(str(out_dir), remote_subpath, model_name="boltz2")
+        pred_dir = find_boltz2_prediction_dir(out_dir, complex_id) or out_dir
+        valid = sync_to_remote(str(pred_dir), remote_subpath, model_name="boltz2")
         upload_done_flag(
             remote_subpath,
             {
@@ -1387,6 +1406,140 @@ def run_boltz2_one(
     except Exception as exc:
         print(f"[FAIL Boltz-2] {complex_id}: {exc}", flush=True)
         return {"id": complex_id, "status": "failed", "error": str(exc)[-400:]}
+    finally:
+        for d in (msa_stage_dir, in_dir, out_dir):
+            shutil.rmtree(d, ignore_errors=True)
+
+
+@app.function(
+    image=boltz2_image,
+    gpu="A100-80GB",
+    volumes={VOL_PATH: vol},
+    secrets=[rclone_secret],
+    timeout=2400,
+    max_containers=2,
+)
+def run_boltz2_chunk(
+    chunk_id: str,
+    rows: list[dict],
+    msa_mode: str = "cpu_cached",
+    diffusion_samples: int = 5,
+) -> list[dict]:
+    """Runs a mini-batch of up to ~10 complexes in ONE boltz predict process (single 2.3GB weight load)
+    and syncs ONLY predictions/<complex_id>/ (skipping processed/ and lightning_logs/) to Drive."""
+    results: list[dict] = []
+    pending_rows: list[dict] = []
+
+    for row in rows:
+        cid = row["complex_id"].strip()
+        if remote_exists(f"boltz2_modal/{cid}/done.flag"):
+            print(f"[SKIP Boltz-2] {cid} already synced.", flush=True)
+            results.append({"id": cid, "status": "skipped"})
+        else:
+            pending_rows.append(row)
+
+    if not pending_rows:
+        return results
+
+    vol.reload()
+    cache_dir = Path(f"{VOL_PATH}/weights/boltz2")
+    if not (cache_dir / "boltz2_conf.ckpt").is_file() or not (cache_dir / "mols").is_dir():
+        raise RuntimeError(
+            "Boltz-2 weights missing in /vol/weights/boltz2. Run stage=setup_boltz2_weights first."
+        )
+
+    msa_stage_dir = Path(f"/tmp/boltz2_msas/{chunk_id}")
+    in_dir = Path(f"/tmp/boltz2_in/{chunk_id}")
+    out_dir = Path(f"/tmp/boltz2_out/{chunk_id}")
+    for d in (msa_stage_dir, in_dir, out_dir):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True, exist_ok=True)
+
+    try:
+        for row in pending_rows:
+            cid = row["complex_id"].strip()
+            msa_paths: dict[str, str] = {}
+            if msa_mode == "cpu_cached":
+                c_msa_dir = msa_stage_dir / cid
+                c_msa_dir.mkdir(parents=True, exist_ok=True)
+                for chain_id, col in (("A", "antigen_seq"), ("H", "heavy_seq"), ("L", "light_seq")):
+                    seq = (row.get(col) or "").strip()
+                    if not seq:
+                        continue
+                    src_a3m = Path(f"{VOL_PATH}/msa/chains/{seq_hash(seq)}.a3m")
+                    if not src_a3m.exists():
+                        raise RuntimeError(
+                            f"Cached Boltz-2 MSA missing: {src_a3m}. Run stage=prep_cpu first."
+                        )
+                    csv_text = a3m_to_boltz_csv(
+                        src_a3m.read_text(encoding="utf-8", errors="ignore"),
+                        seq,
+                        max_rows=4096,
+                    )
+                    dst_csv = c_msa_dir / f"{chain_id}.csv"
+                    dst_csv.write_text(csv_text, encoding="utf-8")
+                    msa_paths[chain_id] = str(dst_csv)
+
+            yaml_text = build_boltz_yaml(row, msa_paths=msa_paths if msa_mode == "cpu_cached" else None)
+            (in_dir / f"{cid}.yaml").write_text(yaml_text, encoding="utf-8")
+
+        env = {
+            **os.environ,
+            "BOLTZ_CACHE": str(cache_dir),
+            "HF_HOME": "/tmp/hf_cache",
+            "TORCH_HOME": "/tmp/torch_cache",
+        }
+        cmd = build_boltz2_predict_cmd(
+            yaml_file=in_dir,
+            out_dir=out_dir,
+            cache_dir=cache_dir,
+            diffusion_samples=diffusion_samples,
+            msa_mode=msa_mode,
+            seed=42,
+        )
+        print(
+            f"[START Boltz-2 Chunk {chunk_id}] {len(pending_rows)} complexes in 1 model load",
+            flush=True,
+        )
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=2100)
+        cli_tail = ""
+        if res.returncode != 0:
+            cli_tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-1500:]
+            print(
+                f"[WARN Boltz-2 Chunk {chunk_id}] exit {res.returncode} — checking partial predictions:\n{cli_tail}",
+                flush=True,
+            )
+
+        for row in pending_rows:
+            cid = row["complex_id"].strip()
+            remote_subpath = f"boltz2_modal/{cid}"
+            try:
+                pred_dir = find_boltz2_prediction_dir(out_dir, cid)
+                if pred_dir is None:
+                    raise RuntimeError(
+                        f"Missing predictions/{cid} (boltz exit {res.returncode}): {cli_tail[-300:]}"
+                    )
+                valid = sync_to_remote(str(pred_dir), remote_subpath, model_name="boltz2")
+                upload_done_flag(
+                    remote_subpath,
+                    {
+                        "complex_id": cid,
+                        "model": "boltz2_modal",
+                        "msa_mode": msa_mode,
+                        "seed": 42,
+                        "diffusion_samples": diffusion_samples,
+                        "chunk_id": chunk_id,
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                        "n_struct_files": len(valid),
+                        "total_bytes": sum(p.stat().st_size for p in valid),
+                    },
+                )
+                print(f"[DONE Boltz-2] {cid} ({len(valid)} structs synced)", flush=True)
+                results.append({"id": cid, "status": "completed", "files": len(valid)})
+            except Exception as exc:
+                print(f"[FAIL Boltz-2] {cid}: {exc}", flush=True)
+                results.append({"id": cid, "status": "failed", "error": str(exc)[-400:]})
+        return results
     finally:
         for d in (msa_stage_dir, in_dir, out_dir):
             shutil.rmtree(d, ignore_errors=True)
@@ -1456,8 +1609,17 @@ def main(
         if msa_mode == "cpu_cached":
             preflight = verify_boltz2_ready_cpu.remote(rows)
             print("Boltz-2 CPU Pre-Flight OK:", json.dumps(preflight))
-        jobs = [(r["complex_id"].strip(), r, msa_mode, diffusion_samples) for r in rows]
-        results = list(run_boltz2_one.starmap(jobs))
+        chunks = chunk_rows_for_boltz2(rows, chunk_size=10)
+        chunk_jobs = [
+            (f"b2_s{start_idx}_c{idx}", chunk, msa_mode, diffusion_samples)
+            for idx, chunk in enumerate(chunks)
+        ]
+        print(
+            f"Dispatching {len(rows)} Boltz-2 complexes as {len(chunk_jobs)} mini-batch chunk(s) "
+            f"(up to 10/chunk, max_containers=2)",
+            flush=True,
+        )
+        results = [item for chunk_res in run_boltz2_chunk.starmap(chunk_jobs) for item in chunk_res]
     else:
         raise ValueError(
             f"Unknown stage: {stage}. Modal handles prep_cpu, setup_weights, setup_boltz2_weights, "
