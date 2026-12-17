@@ -1,18 +1,20 @@
-name: Run CPU Prep & OpenFold3 on Modal (Pure-GPU)
+name: Run CPU Prep, OpenFold3 & Boltz-2 on Modal (Pure-GPU)
 
 on:
   workflow_dispatch:
     inputs:
       stage:
-        description: "Modal stage (prep_cpu prepares MSAs for ALL models; GPU runs OpenFold3 only)"
+        description: "Modal stage (run setup_boltz2_weights once on CPU before boltz2 GPU)"
         required: true
         type: choice
-        default: "prep_cpu"
+        default: "boltz2"
         options:
           - prep_cpu
           - setup_weights
+          - setup_boltz2_weights
           - msa_cpu
           - openfold3
+          - boltz2
       msa_mode:
         description: "cpu_cached (0s GPU network wait + CPU preflight gate) or inline_server fallback"
         required: true
@@ -22,22 +24,22 @@ on:
           - cpu_cached
           - inline_server
       start_idx:
-        description: "0-based start row index for batch slicing (e.g. 0, 20, 40)"
+        description: "0-based start row index for batch slicing (e.g. 0, 35, 70, 105, 140)"
         required: true
         default: "0"
       limit:
-        description: "Complexes in this dispatch (200 for ALL msa_cpu overnight; 20-25 for OpenFold3 GPU)"
+        description: "Complexes in this dispatch (25-35 for GPU batches; 200 for ALL CPU prep)"
         required: true
-        default: "200"
+        default: "35"
       diffusion_samples:
-        description: "Diffusion samples for OpenFold3"
+        description: "Diffusion samples for OpenFold3 or Boltz-2"
         required: true
         default: "5"
       csv_path:
-        description: "CSV selector (use ALL for 1-shot overnight msa_cpu across both tiers = 171 complexes)"
+        description: "CSV selector (ALL = 171 complexes: 41 Tier-2 + 130 viral Tier-1)"
         required: true
         type: choice
-        default: "data/complexes_41.csv"
+        default: "ALL"
         options:
           - ALL
           - data/complexes_41.csv

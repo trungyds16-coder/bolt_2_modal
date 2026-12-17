@@ -613,3 +613,33 @@ def test_lightning_rclone_default_home_and_chai1_deps(tmp_path: Path, monkeypatc
                 lg.check_chai1_prep_deps()
 
 
+def test_modal_boltz2_preflight_and_cmd_builder(tmp_path: Path):
+    w_b2 = tmp_path / "boltz2_w"
+    c_dir = tmp_path / "chains"
+    with pytest.raises(RuntimeError, match="Boltz-2 checkpoint missing"):
+        mp.check_boltz2_assets_on_disk(w_b2, c_dir, [SAMPLE_VHH], min_ckpt_bytes=4)
+
+    w_b2.mkdir()
+    (w_b2 / "boltz2_conf.ckpt").write_bytes(b"ckpt_data")
+    with pytest.raises(RuntimeError, match="mols/ directory missing"):
+        mp.check_boltz2_assets_on_disk(w_b2, c_dir, [SAMPLE_VHH], min_ckpt_bytes=4)
+
+    (w_b2 / "mols").mkdir()
+    (w_b2 / "mols" / "ALA.pkl").write_bytes(b"mol")
+    with pytest.raises(RuntimeError, match="Missing 2 pre-computed .a3m"):
+        mp.check_boltz2_assets_on_disk(w_b2, c_dir, [SAMPLE_VHH], min_ckpt_bytes=4)
+
+    c_dir.mkdir()
+    for col in ("antigen_seq", "heavy_seq"):
+        h = mp.seq_hash(SAMPLE_VHH[col])
+        (c_dir / f"{h}.a3m").write_text(">101\nACDEFGHIKLMNPQRSTVWY\n", encoding="utf-8")
+    info = mp.check_boltz2_assets_on_disk(w_b2, c_dir, [SAMPLE_VHH], min_ckpt_bytes=4)
+    assert info["mols_ready"] is True and info["verified_unique_msas"] == 2
+
+    cmd_cached = mp.build_boltz2_predict_cmd("/tmp/in.yaml", "/tmp/out", "/vol/weights/boltz2", 5, "cpu_cached", 42)
+    assert "--model" in cmd_cached and "boltz2" in cmd_cached
+    assert "--seed" in cmd_cached and "42" in cmd_cached
+    assert "--use_msa_server" not in cmd_cached
+
+    cmd_online = mp.build_boltz2_predict_cmd("/tmp/in.yaml", "/tmp/out", "/vol/weights/boltz2", 5, "inline_server", 42)
+    assert "--use_msa_server" in cmd_online

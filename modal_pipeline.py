@@ -67,6 +67,13 @@ openfold3_image = (
     .pip_install("openfold3[cuequivariance]>=0.4.0,<0.5.0")
 )
 
+# Isolated Boltz-2 image (MIT open-weights, cutoff 2023-06-01, CUDA/cuEquivariance kernels)
+boltz2_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("rclone", "curl", "git", "wget", "build-essential", "libxrender1", "libxext6", "libsm6")
+    .pip_install("boltz[cuda]>=2.2.0")
+)
+
 
 # =====================================================================
 # RCLONE & ATOMIC CHECKPOINT HELPERS
@@ -295,7 +302,7 @@ def a3m_to_boltz_csv(a3m_text: str, query_seq: str, max_rows: int = 4096) -> str
     seen = {q}
     for _, seq in parse_a3m_records(a3m_text):
         cleaned = re.sub(r"[a-z]", "", seq).strip()
-        if not cleaned or cleaned in seen:
+        if not cleaned or len(cleaned) != len(q) or cleaned in seen:
             continue
         seen.add(cleaned)
         out_lines.append(f"-1,{cleaned}")
@@ -504,6 +511,78 @@ def check_openfold3_assets_on_disk(weights_dir: Path, chains_dir: Path, rows: li
             "Run stage=prep_cpu or stage=msa_cpu on CPU BEFORE starting A100-80GB GPUs!"
         )
     return {"weights_pts": len(pt_files), "verified_unique_msas": len(checked_hashes), "n_rows": len(rows)}
+
+
+def check_boltz2_assets_on_disk(
+    weights_dir: Path,
+    chains_dir: Path,
+    rows: list[dict],
+    min_ckpt_bytes: int = 500_000_000,
+) -> dict:
+    """Pure helper validating Boltz-2 weights (boltz2_conf.ckpt + mols/) and 100% of required chain .a3m files."""
+    ckpt = weights_dir / "boltz2_conf.ckpt"
+    mols_dir = weights_dir / "mols"
+    if not ckpt.is_file() or ckpt.stat().st_size < min_ckpt_bytes:
+        raise RuntimeError(
+            f"Boltz-2 checkpoint missing or incomplete at {ckpt}. Run stage=setup_boltz2_weights first."
+        )
+    if not mols_dir.is_dir() or not any(mols_dir.iterdir()):
+        raise RuntimeError(
+            f"Boltz-2 CCD mols/ directory missing or empty under {mols_dir}. Run stage=setup_boltz2_weights first."
+        )
+    missing: list[str] = []
+    checked_hashes: set[str] = set()
+    for r in rows:
+        for col in ("antigen_seq", "heavy_seq", "light_seq"):
+            seq = (r.get(col) or "").strip()
+            if not seq:
+                continue
+            h = seq_hash(seq)
+            if h in checked_hashes:
+                continue
+            checked_hashes.add(h)
+            if not (chains_dir / f"{h}.a3m").exists():
+                missing.append(f"{r.get('complex_id')}:{col}:{h}")
+    if missing:
+        raise RuntimeError(
+            f"Missing {len(missing)} pre-computed .a3m MSA files for Boltz-2 (first 5: {missing[:5]}). "
+            "Run stage=prep_cpu or stage=msa_cpu on CPU BEFORE starting A100-80GB GPUs!"
+        )
+    return {
+        "boltz2_ckpt_bytes": ckpt.stat().st_size,
+        "mols_ready": True,
+        "verified_unique_msas": len(checked_hashes),
+        "n_rows": len(rows),
+    }
+
+
+def build_boltz2_predict_cmd(
+    yaml_file: str | Path,
+    out_dir: str | Path,
+    cache_dir: str | Path,
+    diffusion_samples: int = 5,
+    msa_mode: str = "cpu_cached",
+    seed: int = 42,
+) -> list[str]:
+    """Builds reproducible Boltz-2 CLI command (locked seed, mmcif output, local cache, optional MSA server)."""
+    cmd = [
+        "boltz", "predict", str(yaml_file),
+        "--out_dir", str(out_dir),
+        "--cache", str(cache_dir),
+        "--model", "boltz2",
+        "--accelerator", "gpu",
+        "--devices", "1",
+        "--diffusion_samples", str(diffusion_samples),
+        "--recycling_steps", "3",
+        "--sampling_steps", "200",
+        "--seed", str(seed),
+        "--output_format", "mmcif",
+        "--override",
+        "--num_workers", "2",
+    ]
+    if msa_mode != "cpu_cached":
+        cmd.append("--use_msa_server")
+    return cmd
 
 
 # =====================================================================
@@ -1090,6 +1169,229 @@ def run_openfold3_one(
         shutil.rmtree(msa_stage_dir, ignore_errors=True)
 
 
+# =====================================================================
+# STAGE 1C (CPU, max_containers=1): Boltz-2 Weight & CCD Download ($0 GPU)
+# =====================================================================
+def _download_file_atomic(url: str, dest: Path, min_bytes: int = 1024) -> int:
+    """Streams a file to dest.part and atomically renames on verified completion."""
+    import requests
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size >= min_bytes:
+        return dest.stat().st_size
+    part = dest.with_suffix(dest.suffix + ".part")
+    with requests.get(url, stream=True, timeout=(30, 600)) as r:
+        r.raise_for_status()
+        with open(part, "wb") as f:
+            for chunk in r.iter_content(chunk_size=4 * 1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+    size = part.stat().st_size
+    if size < min_bytes:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"Downloaded {dest.name} too small ({size} bytes < {min_bytes})")
+    os.replace(part, dest)
+    return size
+
+
+@app.function(
+    image=base_cpu_image,
+    volumes={VOL_PATH: vol},
+    timeout=1800,
+    max_containers=1,
+)
+def setup_boltz2_weights():
+    """Downloads Boltz-2 structure weights + CCD mols/ cache on CPU ($0 GPU) to /vol/weights/boltz2."""
+    vol.reload()
+    target = Path(f"{VOL_PATH}/weights/boltz2")
+    target.mkdir(parents=True, exist_ok=True)
+
+    ckpt_path = target / "boltz2_conf.ckpt"
+    ccd_path = target / "ccd.pkl"
+    mols_tar = target / "mols.tar"
+    mols_dir = target / "mols"
+
+    ckpt_size = _download_file_atomic(
+        "https://huggingface.co/boltz-community/boltz-2/resolve/main/boltz2_conf.ckpt",
+        ckpt_path,
+        min_bytes=1_000_000_000,
+    )
+    print(f"[Boltz-2 Weights] boltz2_conf.ckpt ready ({ckpt_size / 1e9:.2f} GB)", flush=True)
+
+    ccd_size = _download_file_atomic(
+        "https://huggingface.co/boltz-community/boltz-1/resolve/main/ccd.pkl",
+        ccd_path,
+        min_bytes=50_000_000,
+    )
+    print(f"[Boltz-2 Weights] ccd.pkl ready ({ccd_size / 1e6:.1f} MB)", flush=True)
+
+    if not mols_dir.is_dir() or not any(mols_dir.iterdir()):
+        tar_size = _download_file_atomic(
+            "https://huggingface.co/boltz-community/boltz-2/resolve/main/mols.tar",
+            mols_tar,
+            min_bytes=500_000_000,
+        )
+        print(f"[Boltz-2 Weights] Extracting mols.tar ({tar_size / 1e9:.2f} GB)...", flush=True)
+        with tarfile.open(mols_tar, "r:*") as tf:
+            tf.extractall(path=target)
+        mols_tar.unlink(missing_ok=True)
+
+    if not mols_dir.is_dir() or not any(mols_dir.iterdir()):
+        raise RuntimeError(f"Boltz-2 mols/ extraction failed under {mols_dir}")
+
+    vol.commit()
+    n_mols = sum(1 for _ in mols_dir.iterdir())
+    print(f"[Boltz-2 Weights] Committed to Volume ({n_mols} entries in mols/).", flush=True)
+    return {
+        "status": "ready",
+        "ckpt_bytes": ckpt_size,
+        "ccd_bytes": ccd_size,
+        "mols_entries": n_mols,
+    }
+
+
+@app.function(
+    image=base_cpu_image,
+    volumes={VOL_PATH: vol},
+    secrets=[rclone_secret],
+    timeout=600,
+    max_containers=1,
+)
+def verify_boltz2_ready_cpu(rows: list[dict]) -> dict:
+    """CPU Pre-Flight Gate ($0 GPU): auto-syncs Drive `msa_cache/chains/` if needed, then verifies Boltz-2 weights & 100% MSAs."""
+    vol.reload()
+    chains_dir = Path(f"{VOL_PATH}/msa/chains")
+    chains_dir.mkdir(parents=True, exist_ok=True)
+    missing_local = any(
+        not (chains_dir / f"{seq_hash((r.get(col) or '').strip())}.a3m").exists()
+        for r in rows
+        for col in ("antigen_seq", "heavy_seq", "light_seq")
+        if (r.get(col) or "").strip()
+    )
+    if missing_local:
+        conf_path = None
+        try:
+            conf_path, remote_root = _write_rclone_conf()
+            subprocess.run(
+                ["rclone", "copy", f"{remote_root}/msa_cache/chains", str(chains_dir), "--config", conf_path, "--ignore-existing"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            vol.commit()
+        except Exception as exc:
+            print(f"[WARN] Boltz-2 pre-flight Drive msa_cache/chains pull note: {exc}")
+        finally:
+            _cleanup_rclone_conf(conf_path)
+
+    return check_boltz2_assets_on_disk(
+        Path(f"{VOL_PATH}/weights/boltz2"),
+        chains_dir,
+        rows,
+    )
+
+
+# =====================================================================
+# STAGE 3 (Pure-GPU A100-80GB): Open-Weights Boltz-2 (Read-only Volume)
+# =====================================================================
+@app.function(
+    image=boltz2_image,
+    gpu="A100-80GB",
+    volumes={VOL_PATH: vol},
+    secrets=[rclone_secret],
+    timeout=1200,
+    max_containers=2,
+)
+def run_boltz2_one(
+    complex_id: str,
+    row: dict,
+    msa_mode: str = "cpu_cached",
+    diffusion_samples: int = 5,
+):
+    remote_subpath = f"boltz2_modal/{complex_id}"
+    if remote_exists(f"{remote_subpath}/done.flag"):
+        print(f"[SKIP Boltz-2] {complex_id} already synced.")
+        return {"id": complex_id, "status": "skipped"}
+
+    vol.reload()
+    cache_dir = Path(f"{VOL_PATH}/weights/boltz2")
+    if not (cache_dir / "boltz2_conf.ckpt").is_file() or not (cache_dir / "mols").is_dir():
+        raise RuntimeError(
+            "Boltz-2 weights missing in /vol/weights/boltz2. Run stage=setup_boltz2_weights first."
+        )
+
+    msa_stage_dir = Path(f"/tmp/boltz2_msas/{complex_id}")
+    in_dir = Path(f"/tmp/boltz2_in/{complex_id}")
+    out_dir = Path(f"/tmp/boltz2_out/{complex_id}")
+    for d in (msa_stage_dir, in_dir, out_dir):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True, exist_ok=True)
+
+    msa_paths: dict[str, str] = {}
+    if msa_mode == "cpu_cached":
+        for cid, col in (("A", "antigen_seq"), ("H", "heavy_seq"), ("L", "light_seq")):
+            seq = (row.get(col) or "").strip()
+            if not seq:
+                continue
+            src_a3m = Path(f"{VOL_PATH}/msa/chains/{seq_hash(seq)}.a3m")
+            if not src_a3m.exists():
+                raise RuntimeError(f"Cached Boltz-2 MSA missing: {src_a3m}. Run stage=prep_cpu first.")
+            csv_text = a3m_to_boltz_csv(src_a3m.read_text(encoding="utf-8", errors="ignore"), seq, max_rows=4096)
+            dst_csv = msa_stage_dir / f"{cid}.csv"
+            dst_csv.write_text(csv_text, encoding="utf-8")
+            msa_paths[cid] = str(dst_csv)
+
+    yaml_text = build_boltz_yaml(row, msa_paths=msa_paths if msa_mode == "cpu_cached" else None)
+    yaml_file = in_dir / f"{complex_id}.yaml"
+    yaml_file.write_text(yaml_text, encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "BOLTZ_CACHE": str(cache_dir),
+        "HF_HOME": "/tmp/hf_cache",
+        "TORCH_HOME": "/tmp/torch_cache",
+    }
+
+    cmd = build_boltz2_predict_cmd(
+        yaml_file=yaml_file,
+        out_dir=out_dir,
+        cache_dir=cache_dir,
+        diffusion_samples=diffusion_samples,
+        msa_mode=msa_mode,
+        seed=42,
+    )
+
+    try:
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1100)
+        if res.returncode != 0:
+            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[-1500:]
+            print(f"[FAIL Boltz-2] {complex_id} (exit {res.returncode}):\n{tail}", flush=True)
+            raise RuntimeError(f"boltz predict exit {res.returncode}: {tail[-400:]}")
+        valid = sync_to_remote(str(out_dir), remote_subpath, model_name="boltz2")
+        upload_done_flag(
+            remote_subpath,
+            {
+                "complex_id": complex_id,
+                "model": "boltz2_modal",
+                "msa_mode": msa_mode,
+                "seed": 42,
+                "diffusion_samples": diffusion_samples,
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "n_struct_files": len(valid),
+                "total_bytes": sum(p.stat().st_size for p in valid),
+            },
+        )
+        return {"id": complex_id, "status": "completed", "files": len(valid)}
+    except Exception as exc:
+        print(f"[FAIL Boltz-2] {complex_id}: {exc}", flush=True)
+        return {"id": complex_id, "status": "failed", "error": str(exc)[-400:]}
+    finally:
+        for d in (msa_stage_dir, in_dir, out_dir):
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def load_rows_from_csv_spec(csv_path: str) -> list[dict]:
     """Loads one CSV, comma-separated CSVs, or 'ALL' (Tier 2 41 + Tier 1 130 = 171 complexes)."""
     spec = csv_path.strip()
@@ -1119,6 +1421,11 @@ def main(
     diffusion_samples: int = 5,
     csv_path: str = "data/complexes_41.csv",
 ):
+    if stage == "setup_boltz2_weights":
+        b2_res = setup_boltz2_weights.remote()
+        print(json.dumps({"boltz2_weights": b2_res}, indent=2))
+        return
+
     if stage in ("prep_cpu", "setup_weights"):
         weight_res = setup_openfold3_weights.remote()
         if stage == "setup_weights":
@@ -1145,10 +1452,16 @@ def main(
             print("CPU Pre-Flight OK:", json.dumps(preflight))
         jobs = [(r["complex_id"].strip(), r, msa_mode, diffusion_samples) for r in rows]
         results = list(run_openfold3_one.starmap(jobs))
+    elif stage == "boltz2":
+        if msa_mode == "cpu_cached":
+            preflight = verify_boltz2_ready_cpu.remote(rows)
+            print("Boltz-2 CPU Pre-Flight OK:", json.dumps(preflight))
+        jobs = [(r["complex_id"].strip(), r, msa_mode, diffusion_samples) for r in rows]
+        results = list(run_boltz2_one.starmap(jobs))
     else:
         raise ValueError(
-            f"Unknown stage: {stage}. Modal handles prep_cpu, setup_weights, msa_cpu, openfold3. "
-            "(Boltz-2 runs on NVIDIA NIM; Chai-1 runs on Lightning AI; AF2 runs on Colab Pro)."
+            f"Unknown stage: {stage}. Modal handles prep_cpu, setup_weights, setup_boltz2_weights, "
+            "msa_cpu, openfold3, boltz2."
         )
 
     print(json.dumps(results, indent=2))
