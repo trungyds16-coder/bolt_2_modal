@@ -1,0 +1,90 @@
+name: Run Protenix v1.0.0 (Modal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Execution stage (prep_cpu = $0 GPU | smoke_longest = 981aa VRAM test | fold = LPT chunked run)"
+        required: true
+        default: "prep_cpu"
+        type: choice
+        options:
+          - prep_cpu
+          - smoke_longest
+          - fold
+      csv_path:
+        description: "Dataset CSV"
+        required: true
+        default: "ALL"
+        type: choice
+        options:
+          - ALL
+          - data/complexes_41.csv
+          - data/complexes_viral_150.csv
+      gpu_tier:
+        description: "Modal GPU tier (smoke-test A100-40GB first; fallback A100-80GB if peak VRAM > 35 GB)"
+        required: true
+        default: "A100-40GB"
+        type: choice
+        options:
+          - A100-40GB
+          - A100-80GB
+      ablation_mode:
+        description: "protein_only (main 171 benchmark) or all_atom (paired ion/glycan ablation)"
+        required: true
+        default: "protein_only"
+        type: choice
+        options:
+          - protein_only
+          - all_atom
+      start_idx:
+        description: "Start index"
+        required: true
+        default: "0"
+        type: string
+      limit:
+        description: "Max complexes in this dispatch (recommended: 60)"
+        required: true
+        default: "60"
+        type: string
+      chunk_size:
+        description: "Complexes per single model-load JSON chunk (recommended: 10)"
+        required: true
+        default: "10"
+        type: string
+
+concurrency:
+  group: protenix-modal-pipeline
+  cancel-in-progress: false
+
+jobs:
+  run-protenix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Modal CLI
+        run: pip install --quiet modal
+
+      - name: Run Protenix v1.0.0 Modal Pipeline
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          RCLONE_CONF_TEXT: ${{ secrets.RCLONE_CONF_TEXT }}
+          RCLONE_REMOTE: ${{ secrets.RCLONE_REMOTE }}
+        run: |
+          modal run protenix_modal.py \
+            --stage "${{ inputs.stage }}" \
+            --csv-path "${{ inputs.csv_path }}" \
+            --gpu-tier "${{ inputs.gpu_tier }}" \
+            --ablation-mode "${{ inputs.ablation_mode }}" \
+            --start-idx "${{ inputs.start_idx }}" \
+            --limit "${{ inputs.limit }}" \
+            --chunk-size "${{ inputs.chunk_size }}"
