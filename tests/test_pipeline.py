@@ -646,7 +646,6 @@ def test_modal_boltz2_preflight_and_cmd_builder(tmp_path: Path):
 
 
 def test_modal_boltz2_chunking_and_prediction_dir(tmp_path):
-    mp = _load_modal_pipeline_with_stubs()
     rows = [{"complex_id": f"C{i:02d}"} for i in range(25)]
     chunks = mp.chunk_rows_for_boltz2(rows, chunk_size=10)
     assert [len(c) for c in chunks] == [10, 10, 5]
