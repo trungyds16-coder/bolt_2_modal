@@ -1,25 +1,28 @@
 """
-Chai-1 Modal v3 Pipeline (3-Tier CPU-Prep -> GPU-Only Inference -> CPU-Sync)
-===========================================================================
+Chai-1 Modal v3.1 Pipeline (3-Tier CPU-Prep -> GPU-Only Inference -> CPU-Sync)
+==============================================================================
 Drop-in module for `trungyds16-coder/bolt_2_modal` with the same CLI / GitHub
 Actions interface as `modal_pipeline.py` (`--csv-path`, `--start`, `--limit`,
 `--num-trunk-recycles`, `--num-diffn-timesteps`, `--seed`, `--gpu`,
 `--workers-per-gpu`, `--containers`).
 
 Reuses existing Modal/GitHub infrastructure with ZERO extra setup:
-  - Modal Secret: `rclone-config`
-  - Modal Volume: `ab-ag-weights-and-msa`
+  - Modal Secret: `rclone-config` (supports raw INI, base64-encoded, or \n-escaped)
+  - Modal Volume: `ab-ag-weights-and-msa` (reuses `/vol/msa/chains/` directly)
   - GitHub Secrets: `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`
 """
 
 from __future__ import annotations
 
+import base64
+import configparser
 import csv
 import hashlib
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -37,13 +40,14 @@ LOCKED_NUM_SAMPLES = 5  # Chai-1 run_inference always generates 5 models (idx 0.
 
 VOL_PATH = Path("/vol")
 WEIGHTS_DIR = VOL_PATH / "chai1_weights"
-MSA_A3M_DIR = VOL_PATH / "msa_cache" / "chains"
+MSA_A3M_DIR = VOL_PATH / "msa" / "chains"  # Matches modal_pipeline.py canonical cache
 MSA_PQT_DIR = VOL_PATH / "chai1_msa_pqt"
 OUT_STAGE_DIR = VOL_PATH / "chai1_out"
 
 app = modal.App(APP_NAME)
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
+# Keep exact image definitions to reuse Modal's cached layers without rebuilding
 cpu_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("curl", "unzip", "rclone")
@@ -61,30 +65,65 @@ gpu_image = (
 )
 
 
+def decode_rclone_conf(raw_conf: str) -> tuple[str, str, list[str]]:
+    """Parses raw, base64-encoded, or \n-escaped rclone INI config (matches modal_pipeline.py)."""
+    txt = raw_conf.strip()
+    if "[" not in txt and "type" not in txt:
+        try:
+            dec = base64.b64decode(txt).decode("utf-8", errors="ignore").strip()
+            if "[" in dec and "type" in dec:
+                txt = dec
+        except Exception:
+            pass
+    if "\\n" in txt and "\n" not in txt:
+        txt = txt.replace("\\n", "\n")
+
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read_string(txt)
+    sections = cp.sections()
+    if not sections:
+        raise ValueError("RCLONE_CONF_TEXT does not contain a valid [remote] section.")
+    drive_secs = [
+        s for s in sections if cp.get(s, "type", fallback="").strip().lower() == "drive"
+    ]
+    detected = drive_secs[0] if drive_secs else sections[0]
+    return txt.rstrip() + "\n", detected, sections
+
+
 def _setup_rclone_conf() -> tuple[str, str]:
-    conf_text = (
+    """Writes decoded RCLONE_CONF_TEXT/RCLONE_CONF to 0600 temp file and returns (conf_path, remote_name)."""
+    raw = (
         os.environ.get("RCLONE_CONF_TEXT")
         or os.environ.get("RCLONE_CONF")
         or ""
     ).strip()
-    if not conf_text:
+    if not raw:
         raise RuntimeError(
             f"Missing RCLONE_CONF_TEXT / RCLONE_CONF in Modal secret '{RCLONE_SECRET_NAME}'."
         )
-    conf_path = Path("/tmp/rclone.conf")
-    conf_path.write_text(conf_text + "\n", encoding="utf-8")
+    conf_txt, detected_remote, sections = decode_rclone_conf(raw)
+
+    fd, conf_path = tempfile.mkstemp(prefix="rclone_", suffix=".conf")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(conf_txt)
+        os.chmod(conf_path, 0o600)
+    except Exception:
+        _cleanup_rclone_conf(conf_path)
+        raise
 
     raw_remote = os.environ.get("RCLONE_REMOTE", "").strip()
-    remote = raw_remote.split(":", 1)[0].strip() if raw_remote else ""
-    if not remote:
-        for line in conf_text.splitlines():
-            s = line.strip()
-            if s.startswith("[") and s.endswith("]"):
-                remote = s[1:-1].strip()
-                break
-    if not remote:
-        raise RuntimeError("Could not detect remote section in rclone.conf.")
-    return str(conf_path), remote
+    env_remote = raw_remote.split(":", 1)[0].strip() if raw_remote else ""
+    remote = env_remote if (env_remote and env_remote in sections) else detected_remote
+    return conf_path, remote
+
+
+def _cleanup_rclone_conf(conf_path: str | None) -> None:
+    if conf_path and os.path.exists(conf_path):
+        try:
+            os.remove(conf_path)
+        except OSError:
+            pass
 
 
 def _run_cmd(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
@@ -105,70 +144,53 @@ def _sha256_16(seq: str) -> str:
     return _sha256_full(seq)[:16]
 
 
-def _parse_a3m_to_pqt(a3m_path: Path, out_pqt_path: Path, query_seq: str) -> None:
-    import pandas as pd
+def _convert_a3m_to_pqt_official(h16: str, src_a3m: Path, out_dir: Path) -> bool:
+    """
+    Convert canonical `{h16}.a3m` to Chai-1 `.aligned.pqt` using official `chai-lab a3m-to-pqt`
+    (100% identical to `scripts/lightning_gpu_companion.py`).
+    """
+    marker = out_dir / f".done_{h16}"
+    if marker.exists():
+        return False
 
-    headers: list[str] = []
-    seqs: list[str] = []
-    cur_h: str | None = None
-    cur_s: list[str] = []
-
-    with a3m_path.open("r", encoding="utf-8", errors="ignore") as f:
-        for raw in f:
-            line = raw.strip().replace("\x00", "")
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith(">"):
-                if cur_h is not None:
-                    headers.append(cur_h)
-                    seqs.append("".join(cur_s))
-                cur_h = line[1:].strip()
-                cur_s = []
-            else:
-                cur_s.append(line)
-        if cur_h is not None:
-            headers.append(cur_h)
-            seqs.append("".join(cur_s))
-
-    if not seqs:
-        raise ValueError(f"Empty A3M file: {a3m_path}")
-
-    first_clean = "".join(c for c in seqs[0] if c.isupper() or c == "-").replace("-", "")
-    if first_clean != query_seq.strip().upper():
-        raise ValueError(
-            f"A3M query mismatch in {a3m_path.name}: "
-            f"expected len={len(query_seq)}, got len={len(first_clean)}"
+    tmp_in = Path(f"/tmp/modal_chai_a3m_{h16}")
+    tmp_out = Path(f"/tmp/modal_chai_pqt_{h16}")
+    shutil.rmtree(tmp_in, ignore_errors=True)
+    shutil.rmtree(tmp_out, ignore_errors=True)
+    tmp_in.mkdir(parents=True, exist_ok=True)
+    tmp_out.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copy2(src_a3m, tmp_in / "uniref90_hits.a3m")
+        res = subprocess.run(
+            ["chai-lab", "a3m-to-pqt", str(tmp_in), "--output-directory", str(tmp_out)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
         )
-
-    rows = []
-    for idx, (hdr, seq) in enumerate(zip(headers, seqs)):
-        if idx == 0:
-            rows.append(
-                {
-                    "sequence": seq,
-                    "source_database": "query",
-                    "pairing_db": "",
-                    "pairing_db_key": "",
-                }
+        if res.returncode != 0:
+            res = subprocess.run(
+                ["chai-lab", "a3m-to-pqt", str(tmp_in)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
             )
-        else:
-            pairing_key = ""
-            if "UniRef100_" in hdr:
-                pairing_key = hdr.split("UniRef100_", 1)[1].split()[0].split("_")[0]
-            rows.append(
-                {
-                    "sequence": seq,
-                    "source_database": "uniref90",
-                    "pairing_db": "uniref90" if pairing_key else "",
-                    "pairing_db_key": pairing_key,
-                }
+        pqt_hits = list(tmp_out.glob("*.aligned.pqt")) + list(tmp_in.glob("*.aligned.pqt"))
+        if not pqt_hits:
+            raise RuntimeError(
+                f"chai-lab a3m-to-pqt produced no .aligned.pqt for {h16}: "
+                f"exit={res.returncode} stderr={res.stderr.strip()[-400:]}"
             )
-
-    df = pd.DataFrame(rows)
-    out_pqt_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_pqt = out_pqt_path.with_suffix(".tmp.pqt")
-    df.to_parquet(tmp_pqt, index=False)
-    tmp_pqt.replace(out_pqt_path)
+        for pqt in pqt_hits:
+            shutil.copy2(pqt, out_dir / pqt.name)
+        marker.write_text("ok\n", encoding="utf-8")
+        return True
+    finally:
+        shutil.rmtree(tmp_in, ignore_errors=True)
+        shutil.rmtree(tmp_out, ignore_errors=True)
 
 
 def _load_complexes_from_csv(csv_paths: list[Path]) -> list[dict[str, Any]]:
@@ -248,155 +270,163 @@ def prepare_chai1_cpu(
     """
     Stage 1 (CPU-Only, $0 GPU):
     - Skip all complexes that already have `done.flag` in Drive `chai1/` or Modal Volume.
-    - Reuse `.a3m` chains on Volume `ab-ag-weights-and-msa`, pull any missing from Drive.
-    - Convert `.a3m -> .aligned.pqt` and pre-download Chai-1 + ESM-2 weights on CPU.
+    - Reuse canonical `.a3m` chains in `/vol/msa/chains/`, pull any missing from Drive.
+    - Convert `.a3m -> .aligned.pqt` via official `chai-lab a3m-to-pqt` and pre-download
+      Chai-1 + ESM-2 weights on CPU.
     """
     t0 = time.time()
-    conf_path, remote = _setup_rclone_conf()
+    conf_path = None
+    try:
+        conf_path, remote = _setup_rclone_conf()
+        print(f"[CPU Pre-Flight] Using rclone remote '{remote}:' | Checking Drive chai1/...", flush=True)
+        proc = _run_cmd(
+            [
+                "rclone",
+                "lsf",
+                f"{remote}:",
+                "--config",
+                conf_path,
+                "--drive-root-folder-id",
+                out_folder_id,
+                "-R",
+                "--files-only",
+                "--include",
+                "done.flag",
+            ]
+        )
+        done_on_drive: set[str] = set()
+        for line in proc.stdout.splitlines():
+            line = line.strip().strip("/")
+            if line.endswith("/done.flag"):
+                done_on_drive.add(line.split("/", 1)[0])
 
-    print("[CPU Pre-Flight] Checking completed complexes on Drive chai1/...", flush=True)
-    proc = _run_cmd(
-        [
-            "rclone",
-            "lsf",
-            f"{remote}:",
-            "--config",
-            conf_path,
-            "--drive-root-folder-id",
-            out_folder_id,
-            "-R",
-            "--files-only",
-            "--include",
-            "done.flag",
-        ]
-    )
-    done_on_drive: set[str] = set()
-    for line in proc.stdout.splitlines():
-        line = line.strip().strip("/")
-        if line.endswith("/done.flag"):
-            done_on_drive.add(line.split("/", 1)[0])
+        done_on_vol: set[str] = set()
+        if OUT_STAGE_DIR.exists():
+            for p in OUT_STAGE_DIR.glob("*/done.flag"):
+                done_on_vol.add(p.parent.name)
 
-    done_on_vol: set[str] = set()
-    if OUT_STAGE_DIR.exists():
-        for p in OUT_STAGE_DIR.glob("*/done.flag"):
-            done_on_vol.add(p.parent.name)
+        done_all = done_on_drive | done_on_vol
+        pending = [c for c in complexes if c["complex_id"] not in done_all]
 
-    done_all = done_on_drive | done_on_vol
-    pending = [c for c in complexes if c["complex_id"] not in done_all]
-
-    print(
-        f"[CPU Pre-Flight] Slice={len(complexes)} | Done(Drive)={len(done_on_drive)} "
-        f"| Done(Vol)={len(done_on_vol)} | Pending={len(pending)}",
-        flush=True,
-    )
-    if pending:
         print(
-            "[CPU Pre-Flight] Running IDs: "
-            + ", ".join(f"{c['complex_id']}({c['total_aa']}aa)" for c in pending),
+            f"[CPU Pre-Flight] Slice={len(complexes)} | Done(Drive)={len(done_on_drive)} "
+            f"| Done(Vol)={len(done_on_vol)} | Pending={len(pending)}",
+            flush=True,
+        )
+        if pending:
+            print(
+                "[CPU Pre-Flight] Running IDs: "
+                + ", ".join(f"{c['complex_id']}({c['total_aa']}aa)" for c in pending),
+                flush=True,
+            )
+
+        if not pending:
+            return {
+                "pending": [],
+                "done_drive": len(done_on_drive),
+                "done_vol": len(done_on_vol),
+                "elapsed_s": round(time.time() - t0, 1),
+            }
+
+        needed_chains: dict[str, str] = {}
+        for c in pending:
+            for seq in c["sequences"]:
+                needed_chains[_sha256_16(seq)] = seq
+
+        MSA_A3M_DIR.mkdir(parents=True, exist_ok=True)
+        MSA_PQT_DIR.mkdir(parents=True, exist_ok=True)
+        WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
+
+        missing_a3m = [
+            h for h in needed_chains if not (MSA_A3M_DIR / f"{h}.a3m").exists()
+        ]
+        if missing_a3m:
+            print(
+                f"[CPU Pre-Flight] Pulling {len(missing_a3m)} missing .a3m chains from Drive...",
+                flush=True,
+            )
+            _run_cmd(
+                [
+                    "rclone",
+                    "copy",
+                    f"{remote}:",
+                    str(MSA_A3M_DIR),
+                    "--config",
+                    conf_path,
+                    "--drive-root-folder-id",
+                    msa_folder_id,
+                    "--include",
+                    "*.a3m",
+                    "--ignore-existing",
+                    "--transfers",
+                    "8",
+                    "--checkers",
+                    "16",
+                ]
+            )
+
+        still_missing = [
+            h for h in needed_chains if not (MSA_A3M_DIR / f"{h}.a3m").exists()
+        ]
+        if still_missing:
+            raise RuntimeError(
+                f"[PRE-FLIGHT GATE FAILED] Missing {len(still_missing)} .a3m chains: "
+                f"{still_missing[:10]}"
+            )
+
+        converted = 0
+        for h16 in needed_chains:
+            if _convert_a3m_to_pqt_official(h16, MSA_A3M_DIR / f"{h16}.a3m", MSA_PQT_DIR):
+                converted += 1
+        print(
+            f"[CPU Pre-Flight] MSA parquet ready (official chai-lab a3m-to-pqt): "
+            f"{len(needed_chains)} chains ({converted} newly converted).",
             flush=True,
         )
 
-    if not pending:
+        os.environ["CHAI_DOWNLOADS_DIR"] = str(WEIGHTS_DIR)
+        os.environ["TORCH_HOME"] = str(WEIGHTS_DIR / "torch")
+        os.environ["HF_HOME"] = str(WEIGHTS_DIR / "hf")
+        marker = WEIGHTS_DIR / ".weights_ready_v2"
+        if not marker.exists():
+            print("[CPU Pre-Flight] Caching Chai-1 & ESM-2 weights on CPU...", flush=True)
+            try:
+                import chai_lab.utils.paths as paths
+
+                for comp in (
+                    "models_v2/feature_embedding.pt",
+                    "models_v2/token_embedder.pt",
+                    "models_v2/trunk.pt",
+                    "models_v2/diffusion_module.pt",
+                    "models_v2/confidence_head.pt",
+                    "models_v2/bond_loss_input_proj.pt",
+                ):
+                    paths.chai1_component(comp)
+                paths.cached_conformers.get_path()
+                if hasattr(paths, "esm_traced_model"):
+                    paths.esm_traced_model.get_path()
+                else:
+                    from chai_lab.data.features.generators.esm import _load_esm_model
+
+                    _load_esm_model()
+                marker.write_text("ok\n", encoding="utf-8")
+                print("[CPU Pre-Flight] All Chai-1 + ESM-2 weights cached.", flush=True)
+            except Exception as exc:
+                print(
+                    f"[CPU Pre-Flight] Note: selective prefetch skipped ({exc}); "
+                    "Chai-1 will cache into /vol/chai1_weights on first run.",
+                    flush=True,
+                )
+
+        volume.commit()
         return {
-            "pending": [],
+            "pending": pending,
             "done_drive": len(done_on_drive),
             "done_vol": len(done_on_vol),
             "elapsed_s": round(time.time() - t0, 1),
         }
-
-    needed_chains: dict[str, str] = {}
-    for c in pending:
-        for seq in c["sequences"]:
-            needed_chains[_sha256_16(seq)] = seq
-
-    MSA_A3M_DIR.mkdir(parents=True, exist_ok=True)
-    MSA_PQT_DIR.mkdir(parents=True, exist_ok=True)
-    WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
-
-    missing_a3m = [
-        h for h in needed_chains if not (MSA_A3M_DIR / f"{h}.a3m").exists()
-    ]
-    if missing_a3m:
-        print(
-            f"[CPU Pre-Flight] Pulling {len(missing_a3m)} missing .a3m chains from Drive...",
-            flush=True,
-        )
-        _run_cmd(
-            [
-                "rclone",
-                "copy",
-                f"{remote}:",
-                str(MSA_A3M_DIR),
-                "--config",
-                conf_path,
-                "--drive-root-folder-id",
-                msa_folder_id,
-                "--include",
-                "*.a3m",
-                "--ignore-existing",
-                "--transfers",
-                "8",
-                "--checkers",
-                "16",
-            ]
-        )
-
-    still_missing = [
-        h for h in needed_chains if not (MSA_A3M_DIR / f"{h}.a3m").exists()
-    ]
-    if still_missing:
-        raise RuntimeError(
-            f"[PRE-FLIGHT GATE FAILED] Missing {len(still_missing)} .a3m chains: "
-            f"{still_missing[:10]}"
-        )
-
-    converted = 0
-    for h16, seq in needed_chains.items():
-        pqt_path = MSA_PQT_DIR / f"{_sha256_full(seq)}.aligned.pqt"
-        if not pqt_path.exists():
-            _parse_a3m_to_pqt(MSA_A3M_DIR / f"{h16}.a3m", pqt_path, seq)
-            converted += 1
-    print(
-        f"[CPU Pre-Flight] MSA parquet ready: {len(needed_chains)} chains "
-        f"({converted} newly converted).",
-        flush=True,
-    )
-
-    os.environ["CHAI_DOWNLOADS_DIR"] = str(WEIGHTS_DIR)
-    os.environ["TORCH_HOME"] = str(WEIGHTS_DIR / "torch")
-    os.environ["HF_HOME"] = str(WEIGHTS_DIR / "hf")
-    marker = WEIGHTS_DIR / ".weights_ready_v1"
-    if not marker.exists():
-        print("[CPU Pre-Flight] Caching Chai-1 & ESM-2 weights on CPU...", flush=True)
-        try:
-            from chai_lab.utils.paths import chai1_component
-
-            for fname in (
-                "feature_embedding.pt",
-                "bond_loss_input_proj.pt",
-                "token_embedder.pt",
-                "trunk.pt",
-                "diffusion_module.pt",
-                "confidence_head.pt",
-                "esm/traced_sdpa_esm2_t36_3B_UR50D_fp16.pt",
-            ):
-                chai1_component(fname)
-            marker.write_text("ok\n", encoding="utf-8")
-            print("[CPU Pre-Flight] All Chai-1 + ESM-2 weights cached.", flush=True)
-        except Exception as exc:
-            print(
-                f"[CPU Pre-Flight] Note: selective prefetch skipped ({exc}); "
-                "Chai-1 will cache into /vol/chai1_weights on first run.",
-                flush=True,
-            )
-
-    volume.commit()
-    return {
-        "pending": pending,
-        "done_drive": len(done_on_drive),
-        "done_vol": len(done_on_vol),
-        "elapsed_s": round(time.time() - t0, 1),
-    }
+    finally:
+        _cleanup_rclone_conf(conf_path)
 
 
 def _run_single_chai1_worker(
@@ -461,6 +491,8 @@ def _run_single_chai1_worker(
     out_dir.mkdir(parents=True, exist_ok=True)
     for fp in cifs + scores:
         shutil.copy2(fp, out_dir / fp.name)
+    for extra in pred_dir.glob("*.pdf"):
+        shutil.copy2(extra, out_dir / extra.name)
 
     elapsed = round(time.time() - t0, 2)
     meta = {
@@ -600,35 +632,38 @@ def sync_outputs_cpu(
     """Stage 3 (CPU-Only, $0 GPU): Upload all completed Chai-1 folders from Volume to Drive."""
     volume.reload()
     t0 = time.time()
-    conf_path, remote = _setup_rclone_conf()
-
-    ready_dirs = [p.parent for p in OUT_STAGE_DIR.glob("*/done.flag")]
-    print(
-        f"[CPU Sync] Uploading {len(ready_dirs)} completed complexes to Drive chai1/...",
-        flush=True,
-    )
-    if ready_dirs:
-        _run_cmd(
-            [
-                "rclone",
-                "copy",
-                str(OUT_STAGE_DIR),
-                f"{remote}:",
-                "--config",
-                conf_path,
-                "--drive-root-folder-id",
-                out_folder_id,
-                "--ignore-existing",
-                "--transfers",
-                "8",
-                "--checkers",
-                "16",
-            ]
+    conf_path = None
+    try:
+        conf_path, remote = _setup_rclone_conf()
+        ready_dirs = [p.parent for p in OUT_STAGE_DIR.glob("*/done.flag")]
+        print(
+            f"[CPU Sync] Uploading {len(ready_dirs)} completed complexes to Drive chai1/...",
+            flush=True,
         )
+        if ready_dirs:
+            _run_cmd(
+                [
+                    "rclone",
+                    "copy",
+                    str(OUT_STAGE_DIR),
+                    f"{remote}:",
+                    "--config",
+                    conf_path,
+                    "--drive-root-folder-id",
+                    out_folder_id,
+                    "--ignore-existing",
+                    "--transfers",
+                    "8",
+                    "--checkers",
+                    "16",
+                ]
+            )
 
-    elapsed = round(time.time() - t0, 1)
-    print(f"[CPU Sync] Upload complete in {elapsed}s.", flush=True)
-    return {"uploaded_checked": len(ready_dirs), "elapsed_s": elapsed}
+        elapsed = round(time.time() - t0, 1)
+        print(f"[CPU Sync] Upload complete in {elapsed}s.", flush=True)
+        return {"uploaded_checked": len(ready_dirs), "elapsed_s": elapsed}
+    finally:
+        _cleanup_rclone_conf(conf_path)
 
 
 @app.local_entrypoint()
