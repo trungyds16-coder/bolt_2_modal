@@ -1,5 +1,5 @@
 """
-Chai-1 Modal v3.1 Pipeline (3-Tier CPU-Prep -> GPU-Only Inference -> CPU-Sync)
+Chai-1 Modal v3.2 Pipeline (3-Tier CPU-Prep -> GPU-Only Inference -> CPU-Sync)
 ==============================================================================
 Drop-in module for `trungyds16-coder/bolt_2_modal` with the same CLI / GitHub
 Actions interface as `modal_pipeline.py` (`--csv-path`, `--start`, `--limit`,
@@ -47,21 +47,32 @@ OUT_STAGE_DIR = VOL_PATH / "chai1_out"
 app = modal.App(APP_NAME)
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
-# Keep exact image definitions to reuse Modal's cached layers without rebuilding
+# Pin pyarrow==17.0.0 + fastparquet to match chai_lab==0.6.1 (numpy~=1.21, pandas~=2.1)
+# and smoke-test parquet read/write at image build time ($0 GPU).
 cpu_image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("curl", "unzip", "rclone")
-    .pip_install("pandas>=2.2.0", "pyarrow>=15.0.0", "chai_lab>=0.6.1")
+    .apt_install("curl", "unzip", "rclone", "libxrender1", "libxext6")
+    .pip_install("chai_lab>=0.6.0,<1.0.0", "pyarrow==17.0.0", "fastparquet")
+    .run_commands(
+        "python -c \"import chai_lab, pandas as pd, pyarrow; "
+        "df=pd.DataFrame({'a':[1]}); df.to_parquet('/tmp/_t.pqt'); "
+        "assert len(pd.read_parquet('/tmp/_t.pqt'))==1; print('CPU parquet OK')\""
+    )
 )
 
 gpu_image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("git", "wget")
+    .apt_install("git", "wget", "kalign", "libxrender1", "libxext6")
     .pip_install(
         "torch==2.5.1",
         extra_index_url="https://download.pytorch.org/whl/cu124",
     )
-    .pip_install("chai_lab>=0.6.1", "pandas>=2.2.0", "pyarrow>=15.0.0")
+    .pip_install("chai_lab>=0.6.0,<1.0.0", "pyarrow==17.0.0", "fastparquet")
+    .run_commands(
+        "python -c \"import torch, chai_lab, pandas as pd, pyarrow; "
+        "df=pd.DataFrame({'a':[1]}); df.to_parquet('/tmp/_t.pqt'); "
+        "assert len(pd.read_parquet('/tmp/_t.pqt'))==1; print('GPU parquet OK')\""
+    )
 )
 
 
