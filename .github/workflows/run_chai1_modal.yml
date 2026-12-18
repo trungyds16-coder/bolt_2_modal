@@ -1,0 +1,87 @@
+name: Run Chai-1 on Modal
+
+on:
+  workflow_dispatch:
+    inputs:
+      csv_path:
+        description: "Dataset CSV path"
+        required: true
+        default: "data/complexes_viral_150.csv"
+        type: choice
+        options:
+          - "data/complexes_viral_150.csv"
+          - "data/complexes_41.csv"
+          - "ALL"
+      start:
+        description: "Start index in CSV (0-based)"
+        required: true
+        default: "0"
+        type: string
+      limit:
+        description: "Max complexes to inspect from start (auto-skips done.flag on Drive)"
+        required: true
+        default: "130"
+        type: string
+      num_trunk_recycles:
+        description: "Chai-1 trunk recycles (locked = 3)"
+        required: true
+        default: "3"
+        type: string
+      num_diffn_timesteps:
+        description: "Chai-1 diffusion timesteps (locked = 200; always 5 samples)"
+        required: true
+        default: "200"
+        type: string
+      seed:
+        description: "Random seed (locked = 42)"
+        required: true
+        default: "42"
+        type: string
+      gpu:
+        description: "Modal GPU type"
+        required: true
+        default: "A100-80GB"
+        type: choice
+        options:
+          - "A100-80GB"
+          - "A100-40GB"
+      workers_per_gpu:
+        description: "Concurrent workers per GPU (2 for >=650aa, 3 for <650aa)"
+        required: true
+        default: "2"
+        type: choice
+        options:
+          - "2"
+          - "3"
+          - "1"
+      containers:
+        description: "Parallel Modal GPU containers"
+        required: true
+        default: "2"
+        type: choice
+        options:
+          - "2"
+          - "1"
+
+jobs:
+  run-chai1-modal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Modal CLI
+        run: pip install --upgrade modal
+
+      - name: Run Chai-1 on Modal
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          modal run chai1_modal.py             --csv-path "${{ inputs.csv_path }}"             --start "${{ inputs.start }}"             --limit "${{ inputs.limit }}"             --num-trunk-recycles "${{ inputs.num_trunk_recycles }}"             --num-diffn-timesteps "${{ inputs.num_diffn_timesteps }}"             --seed "${{ inputs.seed }}"             --gpu "${{ inputs.gpu }}"             --workers-per-gpu "${{ inputs.workers_per_gpu }}"             --containers "${{ inputs.containers }}"
